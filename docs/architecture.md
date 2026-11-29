@@ -12,7 +12,7 @@ cortico-world-astrbot           Coo 侧，TypeScript
 ```
 
 插件是**服务端**，World 是**客户端**。  
-桥只负责连接、收发和策略；人格、记忆、要不要说话由 Coo 决定。
+AstrBot 负责唤醒和原生指令。桥负责连接、收发和会话授权，Coo 负责生成聊天回复。
 
 ---
 
@@ -21,18 +21,19 @@ cortico-world-astrbot           Coo 侧，TypeScript
 ```text
 QQ 消息
   → AstrBot 平台适配器
+  → AstrBot 原生唤醒和处理器匹配
   → 插件事件层（最后执行）
       指令 / 自轮询插件先跑
-      通知类直接推
-      mention 命中：直接推 + stop
-      普通消息只做标记（all 模式）
-  → LLM 阶段
-      插件钩子（第一个执行）
-      推帧 + stop
+      处理主人绑定和平台通知
+      为获准聊天标记接管资格
+  → AstrBot 原生 LLM 请求流程
+      插件 LLM 钩子（第一个执行）
+      复核授权，推送普通聊天
+      Coo 接受或回执不确定时结束 AstrBot 模型链
   → WebSocket
   → World driver
   → world.onBridgeMessage
-  → pushEvent
+  → 按会话类型选定的投递方式写入 Coo 事件
   → 模型
   → astrbot_send_message / astrbot_call_tool
   → WebSocket
@@ -41,7 +42,7 @@ QQ 消息
   → QQ
 ```
 
-`mention` 的主路径是**事件层直接推送**，不依赖 LLM 管线顺序；推送成功后置 `_cortico_pushed` 并 `stop_event()`，LLM 层不会二次推送。
+AstrBot 4.29.1 在插件事件处理之后按原生规则进入 LLM 请求。本地代理先准备请求和模型，再触发 `on_llm_request`。桥已连接、消息已通过会话授权和原生唤醒、且本地代理没有聊天模型时，桥只为这条事件设置本地提供商。已有模型和 AstrBot 的默认选择继续照常使用。桥成功接管时在 AstrBot 调用模型之前停止该轮。[AstrBot 原生事件流程](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.1/astrbot/core/pipeline/process_stage/stage.py) · [本地代理的钩子位置](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.1/astrbot/core/pipeline/process_stage/method/agent_sub_stages/internal.py)
 
 ---
 
@@ -50,48 +51,37 @@ QQ 消息
 | 钩子 | 优先级 | 作用 |
 |---|---|---|
 | `on_astrbot_loaded` | 默认 | 所有插件加载完后重推工具清单 |
-| `event_message_type(ALL)` | `-sys.maxsize` | 最后执行；指令判断、通知、标记 |
-| `on_llm_request` | `sys.maxsize` | 第一个执行；推 Coo + stop |
+| `event_message_type(ALL)` | `-sys.maxsize` | 最后处理绑定、通知和接管资格 |
+| `on_llm_request` | `sys.maxsize` | 第一个处理普通聊天移交、认知隔离 |
 
 ### 事件层
 
 ```text
-AstrBot 已匹配的指令、平台斜杠指令、带当前配置指令前缀的输入
+原生已匹配指令、正则处理器或配置启用的斜杠指令入口
   → 交给 AstrBot
 通知（撤回 / 戳一戳 / 入群…）
   → 桥已连接且范围允许：推送并 stop
   → 桥断开或范围外：不拦，其他插件仍能看到
-桥断开
-  → 不唤醒、不标记
-群范围 allowlist 且不在名单
-  → 不进入
-group_mode=mention
-  → @ 自己 / 回复自己 / 命中 name_aliases，且两级 LLM 开关都开启：直接推 + stop
-  → @全体不算点名
-  → 普通闲聊不进入
-group_mode=all / 私聊
-  → set_extra("_cortico_llm_owned", "group" / "private")
-  → 不推、不 stop
+获准聊天
+  → 桥连接正常且前置插件未回复：标记 _cortico_llm_owned = True
+  → AstrBot 原生唤醒成立后进入 LLM 请求钩子
 ```
-
-`mention` 命中时同时设置 `is_at_or_wake_command = True`，让 AstrBot 4.29.1 的后续阶段也把这一轮当作已唤醒；真正起作用的是这个字段，不是 `is_wake`。
 
 ### LLM 层
 
 ```text
-没有 _cortico_llm_owned → 不是 Coo 的轮次，放行
-已经直接推过 / 已 stop   → 不重复推
-有标记且仍获准接管       → 推帧 + stop
+已拦截或已移交 → 保持原结果
+接管资格不成立、离线或 Coo 明确拒绝 → 交回 AstrBot
+有资格且 Coo 接受，或接管结果不确定 → stop_event
 ```
 
-`stop_event()` 之后，后面的 `on_llm_request` 注入全部跳过。  
-只在 Coo 接管的轮次生效，其他插件的 LLM 轮次不受影响。
+`stop_event()` 之后会跳过后面的 `on_llm_request` 注入及 AstrBot 自身的模型调用。桥在接管时按事件中的实例 ID 和原生会话类型选择 `deliveryTrigger`。默认 `debounce`，管理员可以分私聊、群聊确认开启 `preempt`。抢占作用于 Coo 主会话的在途生成，由桥管理的其他 AstrBot 会话继续按队列接入。
 
 ---
 
 ## 4. 指令怎么切
 
-事件钩子读取 AstrBot 已命中的指令、指令组和正则处理器，也保留平台提供的结构化斜杠指令。带当前配置文件指令前缀的输入留在 AstrBot，避免拼错或停用的指令参数进入对话。普通监听器仍可先观察消息，前置插件停止事件或已发出普通回复时，桥不会接管。
+桥读取 AstrBot 已匹配的指令、指令组成员和正则处理器，也尊重适配器的结构化斜杠指令。当前会话配置了 `/` 指令入口时，未匹配的斜杠消息也留给 AstrBot。其他自定义唤醒词由 AstrBot 处理，通过 LLM 流程的普通聊天可以交给 Coo。
 
 执行顺序：
 
@@ -101,7 +91,7 @@ wakepro / 注册指令 / 自轮询插件
   → LLM 层
 ```
 
-LLM 钩子只处理事件钩子已标记的对话。发送帧前再次读取 AstrBot 的两级 LLM 开关。
+前置插件已回复或停止时，桥放弃接管。只有获准且进入 AstrBot LLM 钩子的普通聊天才交给 Coo。
 
 ---
 
@@ -209,9 +199,9 @@ WebSocket 单帧       16MB
 | 引用 | 按同一图片规则发送，Coo 可从同一会话补用已保存的原图 | 引用可用时转写 |
 | 合并转发 | 分页保留位置，打开图片组件时获取原图或转述 | 打开语音组件时转写 |
 
-文件、视频和音乐当前提供适配器返回的资料字段。媒体回执明确区分已附图、已转述或转写、可按需读取、只有资料、已关闭和不可用。转发分页只整理内容和媒体位置，读取具体图片与语音才触发下载。已保存的引用和图片走 Coo 历史。未下载的转发媒体仍依赖桥的短期消息索引、QQ 文件可用期和当前模型设置。
+普通文件和视频可使用适配器提供的原始组件获取原件。媒体回执区分已获附件、已转述或转写、只有资料、已关闭和不可用。展开引用或转发页时可同时获取其中可访问的原件，也可以按具体路径单独读取。尚未读取的原件依赖桥的短期消息索引和源文件可用期。图片和语音是否同时转成文字由图片模式和转写设置控制。
 
-需要回归正文直发、引用原文、转发嵌套、资源过期和跨会话拒绝。核对结果时要验证 Coo 实际收到了图片附件或转写，单有「图片」或「语音」标签只证明识别了组件类型。
+回归覆盖正文直发、引用原文、嵌套转发、附件过期以及跨会话拒绝。核对回执中实际收到的附件或转写，以及宿主对附件格式的支持。
 
 ## 6. 握手
 
@@ -380,9 +370,10 @@ conv_id → reply_to 查 knownMsgConv → 多会话拒绝 → turnConv（只有 
 `astrbot_plugin_wakepro` 的优先级是 99999，先于我们。  
 它判「不唤醒」时直接 `stop_event()`，Coo 收不到；这是它的职责，不是桥的问题。
 
-### AstrBot 的 LLM 开关
+### `/llm off`
 
-官方指令扩展的 `/llm` 切换当前消息来源所用配置文件的 LLM 开关。只想控制一个会话时，在 AstrBot「自定义规则」调整该会话的 LLM 设置。任意一层关闭后，桥停止接管新的对话。AstrBot 指令和群通知继续按原规则处理，已交给 Coo 的消息仍可完成回包。
+会话级静音，AstrBot 和 Coo 一起停。  
+指令不受影响；通知仍作为上下文进入，但不触发回复。
 
 ### 其他插件的 LLM 注入
 
@@ -425,7 +416,7 @@ World typecheck   通过
 
 ```text
 私聊来回
-群 @ / 回复 / 称呼来回
+按 AstrBot 原生唤醒规则进入的群聊来回
 工具调用（QQ 发言者 / Coo 主人）
 exec 只被 * 覆盖时拒绝
 图片原图 / 转述 / 无视觉模型时的明确原因

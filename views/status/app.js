@@ -504,7 +504,6 @@ function initToken() {
 function applyStatus(s) {
   s = { ...(state.status || {}), ...s };
   state.status = s;
-  if (state.panel === 'instances') updateInstanceSaveStatus();
   const routes = (s.platformRoutes || []).filter(route => route.enabled);
   const safe = routes.filter(route => route.mode === 'safe').length;
   const full = routes.filter(route => route.mode === 'full').length;
@@ -1871,16 +1870,18 @@ function initManagedSettings() {
   });
 }
 
+const instanceDeliveryChoices = { debounce: '合批（默认）', preempt: '抢占未输出的回复' };
+const instanceDeliveryScopes = { private: '私聊', group: '群聊与频道' };
 const instanceFields = [
   { key: 'enabled', label: '接入 Coo', type: 'check', slot: 'instanceEnable' },
   { key: 'mode', label: '接入模式', choices: { safe: '安全模式', full: '完整模式' }, slot: 'instanceModeField' },
   { key: 'owner_id', label: '主人用户 ID', type: 'owner', slot: 'instanceOwnerField' },
   { key: 'group_scope', label: '接入范围', choices: { allowlist: '仅指定会话', all: '全部群聊和频道' }, slot: 'instanceGroupFields' },
-  { key: 'group_mode', label: '唤醒方式', choices: { mention: '仅被叫到', all: '全部消息' }, slot: 'instanceGroupFields' },
+  { key: 'group_trigger', label: '群聊与频道投递方式', choices: instanceDeliveryChoices, slot: 'instanceGroupFields' },
   { key: 'group_allow', label: '已放行的会话', type: 'list', kind: 'group', slot: 'instanceGroupFields' },
-  { key: 'aliases', label: '唤醒称呼（每行一个）', type: 'list', slot: 'instanceGroupFields' },
   { key: 'private_mode', label: '私聊范围', choices: { owner: '仅主人私聊', allowlist: '仅指定私聊', all: '所有私聊', off: '关闭' }, slot: 'instancePrivateFields' },
   { key: 'private_deny', label: '未放行的私聊', choices: { astrbot: '交回 AstrBot', ignore: '静默处理' }, slot: 'instancePrivateFields' },
+  { key: 'private_trigger', label: '私聊投递方式', choices: instanceDeliveryChoices, slot: 'instancePrivateFields' },
   { key: 'private_allow', label: '已放行的私聊', type: 'list', kind: 'private', slot: 'instancePrivateFields' },
   { key: 'desktop_tools', label: '授权桌面使用该实例的主人工具', type: 'check', slot: 'instanceDesktopFields' },
   { key: 'desktop_targets', label: '桌面主动发送目标', type: 'list', kind: 'all', slot: 'instanceDesktopFields' },
@@ -1905,17 +1906,35 @@ let instanceData;
 let instanceLoading = false;
 let instanceDirty = false;
 let instanceSaving = false;
-let instanceSaved = false;
 const instanceControls = new Map();
 
 function selectedInstance() {
   return instanceData?.instances.find(row => row.id === $('instancePick').value);
 }
 
-function updateInstanceSaveStatus() {
-  if (!instanceSaved || instanceDirty || instanceSaving) return;
-  $('instanceFeedback').textContent = state.status?.connected
-    ? '已保存 · Coo 权限已同步' : '已保存 · 等待 Coo 同步实例权限';
+function readInstancePolicy() {
+  return Object.fromEntries(instanceFields.map(field => {
+    const control = instanceControls.get(field.key);
+    const value = field.type === 'check' ? control.checked
+      : field.type === 'list' ? settingLines(control) : control.value.trim();
+    return [field.key, value];
+  }));
+}
+
+function instanceDeliveryAvailable(row, policy, scope) {
+  if (!policy.enabled) return false;
+  if (scope === 'group') {
+    return policy.mode === 'full' && (policy.group_scope === 'all' || policy.group_allow.length > 0);
+  }
+  if (policy.mode === 'safe' || policy.private_mode === 'owner') return Boolean(policy.owner_id);
+  return policy.private_mode === 'all'
+    || (policy.private_mode === 'allowlist' && (policy.private_allow.length > 0 || row.legacyPrivateAccess === true));
+}
+
+function changedInstanceFields(row, policy) {
+  return Object.keys(policy).filter(key => JSON.stringify(policy[key]) !== JSON.stringify(
+    row.policy[key] ?? (key.endsWith('_trigger') ? 'debounce' : row.policy[key]),
+  ));
 }
 
 function setInstanceDirty(dirty) {
@@ -1923,9 +1942,12 @@ function setInstanceDirty(dirty) {
   $('instanceSave').disabled = !dirty || instanceSaving;
   $('instanceDiscard').disabled = !dirty || instanceSaving;
   $('instancePick').disabled = dirty || instanceSaving;
+  $('instanceReload').disabled = instanceLoading || instanceSaving;
+  for (const surface of [$('instanceEnable'), $('instanceTabs'), ...$('instanceForm').querySelectorAll('.instance-pane')]) {
+    surface.inert = instanceSaving;
+  }
   for (const button of $('instanceDirectory').querySelectorAll('button')) button.disabled = dirty || instanceSaving;
   $('instanceDraft').textContent = instanceSaving ? '正在保存…' : dirty ? '有未保存的修改' : '';
-  if (dirty) instanceSaved = false;
 }
 
 function showInstanceTab(name) {
@@ -1939,26 +1961,41 @@ function showInstanceTab(name) {
 }
 
 function syncInstanceFields() {
-  const full = instanceControls.get('mode')?.value === 'full';
-  $('instanceTabs').hidden = !full;
-  if (!full) showInstanceTab('access');
+  const row = selectedInstance();
+  if (!row) return;
+  const policy = readInstancePolicy();
+  const full = policy.mode === 'full';
+  const tabs = $('instanceTabs');
+  tabs.hidden = !policy.enabled;
+  const visibleTabs = new Set(!policy.enabled ? ['access'] : full ? ['access', 'groups', 'private', 'desktop'] : ['access', 'private']);
+  for (const button of tabs.querySelectorAll('[data-instance-tab]')) {
+    button.hidden = !visibleTabs.has(button.dataset.instanceTab);
+  }
+  if (!visibleTabs.has(instanceTab)) showInstanceTab('access');
   $('instanceModeHint').textContent = full
     ? '已放行的会话共用 Coo 主对话。'
     : '仅接入已绑定的主人私聊。';
-  instanceControls.get('group_allow')?.closest('.form-field').toggleAttribute('hidden', instanceControls.get('group_scope')?.value !== 'allowlist');
-  instanceControls.get('private_allow')?.closest('.form-field').toggleAttribute('hidden', instanceControls.get('private_mode')?.value !== 'allowlist');
-  for (const button of $('instanceTabs').querySelectorAll('[data-instance-tab]')) {
-    button.hidden = !full && button.dataset.instanceTab !== 'access';
-  }
+  $('instancePrivateHint').textContent = full
+    ? '设置私聊范围和获准消息的投递方式。'
+    : row.ownerUmo && policy.owner_id === row.policy.owner_id ? '投递方式用于已绑定的主人私聊。'
+      : '指定主人后可以选择投递方式。完成私聊绑定后生效。';
+  const showField = (key, show) => { instanceControls.get(key).closest('.form-field').hidden = !show; };
+  showField('group_allow', policy.group_scope === 'allowlist');
+  showField('group_trigger', instanceDeliveryAvailable(row, policy, 'group'));
+  showField('private_mode', full);
+  showField('private_deny', full);
+  showField('private_allow', full && policy.private_mode === 'allowlist');
+  showField('private_trigger', instanceDeliveryAvailable(row, policy, 'private'));
 }
 
 function pickInstance(id) {
   if (instanceDirty || instanceSaving || !instanceData?.instances.some(row => row.id === id)) return;
+  const focusDirectory = $('instanceDirectory').contains(document.activeElement);
   $('instancePick').value = id;
-  instanceSaved = false;
   $('instanceFeedback').textContent = '';
   showInstanceTab('access');
   drawInstance();
+  if (focusDirectory) $('instanceDirectory').querySelector('[aria-current=true]')?.focus();
 }
 
 function openInstance(id) {
@@ -2058,7 +2095,7 @@ function drawInstance() {
   capability.hidden = !capability.textContent;
 
   for (const field of instanceFields) {
-    const value = row.policy[field.key];
+    const value = row.policy[field.key] ?? (field.choices === instanceDeliveryChoices ? 'debounce' : undefined);
     const id = 'instanceField-' + field.key;
     const item = el('div', 'form-field');
     const label = el('label', '', field.label);
@@ -2100,6 +2137,12 @@ function drawInstance() {
       item.append(label);
       if (field.kind) renderInstanceTargets(field, row, item, control);
       else item.append(control);
+      if (field.choices === instanceDeliveryChoices) {
+        const help = el('small', 'instance-delivery-hint', '合批会把连续消息一起交给 Coo。抢占会立即投递，并可能重算尚未发出的回复。');
+        help.id = id + '-help';
+        control.setAttribute('aria-describedby', help.id);
+        item.append(help);
+      }
     }
     if (field.key === 'desktop_targets' && row.capabilities?.sessionSend === false) item.hidden = true;
     $(field.slot).append(item);
@@ -2108,29 +2151,91 @@ function drawInstance() {
   syncInstanceFields();
 }
 
-async function loadInstances(force = false) {
-  if (instanceLoading) return;
-  if (instanceDirty && !force) {
+function applyInstanceData(data, preferred) {
+  if (!Array.isArray(data?.instances)) throw new Error(data?.message || '实例列表格式不正确。');
+  instanceData = data;
+  const pick = $('instancePick');
+  pick.replaceChildren(...data.instances.map(row => new Option(
+    [row.name || row.id, adapterLabel(row), row.name && row.name !== row.id ? row.id : ''].filter(Boolean).join(' · '), row.id)));
+  if (data.instances.some(row => row.id === preferred)) pick.value = preferred;
+  drawInstance();
+}
+
+async function loadInstances() {
+  if (instanceLoading || instanceSaving) return;
+  if (instanceDirty) {
     $('instanceFeedback').textContent = '保存当前修改后可刷新会话。';
     return;
   }
   instanceLoading = true;
+  $('instanceReload').disabled = true;
+  $('instanceFeedback').textContent = instanceData ? '正在刷新实例…' : '正在读取实例…';
   const pick = $('instancePick');
   const previous = requestedInstance || pick.value;
   try {
-    instanceData = unwrap(await bridge.apiGet('instances'));
-    pick.replaceChildren(...instanceData.instances.map(row => new Option(
-      (row.name !== row.id ? row.name + ' · ' : '') + row.id + ' · ' + row.adapterType, row.id)));
-    if (instanceData.instances.some(row => row.id === previous)) pick.value = previous;
+    const data = unwrap(await bridge.apiGet('instances'));
+    if (instanceDirty || instanceSaving) {
+      $('instanceFeedback').textContent = '';
+      return;
+    }
     if (requestedInstance) showInstanceTab('access');
+    applyInstanceData(data, requestedInstance || previous);
     requestedInstance = '';
-    $('instanceFeedback').textContent = instanceData.instances.length ? '' : '请先在 AstrBot「机器人」中添加实例。';
-    drawInstance();
+    $('instanceFeedback').textContent = data.instances.length ? '' : '请先在 AstrBot「机器人」中添加实例。';
   } catch (error) {
     $('instanceFeedback').textContent = '读取实例失败 · ' + (error.message || error);
   } finally {
     instanceLoading = false;
+    $('instanceReload').disabled = instanceSaving;
   }
+}
+
+async function confirmInstanceChange(row, policy, access, scopes) {
+  const box = $('instanceConfirm');
+  const accept = $('instanceAccept');
+  $('instanceConfirmTitle').textContent = access ? '确认此实例的接入设置' : '确认开启抢占';
+  const details = [];
+  if (access) {
+    details.push(policy.mode === 'full'
+      ? '获准的会话将与桌面共用主对话，回复可能提到桌面聊过的内容。'
+      : '主人私聊将与 Coo 桌面共用主对话。');
+  }
+  if (scopes.length) {
+    details.push('开启抢占后，此范围的新消息可能重算 Coo 主对话尚未发出的回复。桌面回复也会受影响，其他 AstrBot 会话仍依次处理。');
+  }
+  $('instanceConfirmText').textContent = (row.name || row.id) + '。' + details.join('');
+  $('instanceConfirmScopes').hidden = scopes.length === 0;
+  const options = scopes.map(scope => {
+    const label = el('label', 'instance-confirm-scope');
+    const input = el('input');
+    input.type = 'checkbox';
+    label.append(input, el('span', '', '允许' + instanceDeliveryScopes[scope] + '消息抢占'));
+    return { scope, label, input };
+  });
+  $('instanceConfirmChoices').replaceChildren(...options.map(option => option.label));
+  accept.disabled = options.length > 0;
+  return await new Promise(resolve => {
+    const events = new AbortController();
+    const settle = value => {
+      events.abort();
+      if (box.open) box.close();
+      resolve(value);
+    };
+    for (const { input } of options) {
+      input.addEventListener('change', () => {
+        accept.disabled = options.some(option => !option.input.checked);
+      }, { signal: events.signal });
+    }
+    accept.addEventListener('click', () => {
+      if (!accept.disabled) settle(Object.fromEntries(options.map(option => [option.scope, option.input.checked])));
+    }, { signal: events.signal });
+    $('instanceCancel').addEventListener('click', () => settle(null), { signal: events.signal });
+    box.addEventListener('cancel', event => {
+      event.preventDefault();
+      settle(null);
+    }, { signal: events.signal });
+    box.showModal();
+  });
 }
 
 function initInstances() {
@@ -2145,7 +2250,9 @@ function initInstances() {
     drawInstance();
   });
   $('instanceForm').addEventListener('input', () => {
-    setInstanceDirty(true);
+    const row = selectedInstance();
+    if (!row || instanceSaving) return;
+    setInstanceDirty(changedInstanceFields(row, readInstancePolicy()).length > 0);
     syncInstanceFields();
   });
   $('instanceForm').addEventListener('submit', async event => {
@@ -2153,50 +2260,41 @@ function initInstances() {
     const row = selectedInstance();
     const button = $('instanceSave');
     if (!row || button.disabled) return;
-    const policy = Object.fromEntries(instanceFields.map(field => {
-      const c = instanceControls.get(field.key);
-      return [field.key, field.type === 'check' ? c.checked : field.type === 'list' ? settingLines(c) : c.value.trim()];
-    }));
-    const changed = Object.keys(policy).some(key => JSON.stringify(policy[key]) !== JSON.stringify(row.policy[key]));
-    if (!changed) return;
+    const policy = readInstancePolicy();
+    const changed = changedInstanceFields(row, policy);
+    if (!changed.length) return;
     instanceSaving = true;
     setInstanceDirty(true);
-    const confirm = policy.enabled && (!row.policy.enabled || row.policy.owner_id !== policy.owner_id || policy.mode === 'full');
+    const confirm = policy.enabled && (!row.policy.enabled || row.policy.owner_id !== policy.owner_id
+      || (policy.mode === 'full' && changed.some(key => !key.endsWith('_trigger'))));
+    const scopes = Object.keys(instanceDeliveryScopes).filter(scope => {
+      const key = scope + '_trigger';
+      return policy[key] === 'preempt' && instanceDeliveryAvailable(row, policy, scope)
+        && (row.policy[key] !== 'preempt' || !instanceDeliveryAvailable(row, row.policy, scope));
+    });
+    let confirmed = {};
+    let cancelled = false;
     try {
-      if (confirm) {
-        const box = $('instanceConfirm');
-        $('instanceConfirmText').textContent = policy.mode === 'full'
-          ? row.id + ' 放行的会话将共用 Coo 主对话，回复可能提到桌面对话。勾选的桌面授权也会生效。'
-          : row.id + ' 将接入指定主人的私聊，并与 Coo 桌面共用主对话。';
-        const accepted = await new Promise(resolve => {
-          const events = new AbortController();
-          const settle = accepted => {
-            events.abort();
-            if (box.open) box.close();
-            resolve(accepted);
-          };
-          $('instanceAccept').addEventListener('click', () => settle(true), { signal: events.signal });
-          $('instanceCancel').addEventListener('click', () => settle(false), { signal: events.signal });
-          box.addEventListener('cancel', event => {
-            event.preventDefault();
-            settle(false);
-          }, { signal: events.signal });
-          box.showModal();
-        });
-        if (!accepted) return;
+      if (confirm || scopes.length) {
+        confirmed = await confirmInstanceChange(row, policy, confirm, scopes);
+        if (!confirmed) {
+          cancelled = true;
+          return;
+        }
       }
       if (selectedInstance()?.id !== row.id) return;
-      await bridge.apiPost('instances', { instance: row.id, version: row.version, policy, confirmed: confirm });
-      setInstanceDirty(false);
-      await loadInstances(true);
-      instanceSaved = true;
-      await refresh();
+      const saved = unwrap(await bridge.apiPost('instances', {
+        instance: row.id, version: row.version, policy, confirmed: confirm, confirmPreempt: confirmed,
+      }));
+      applyInstanceData(saved, row.id);
+      $('instanceFeedback').textContent = saved.synced ? '已保存到 AstrBot。' : '已保存到 AstrBot，等待 Coo 同步新设置。';
+      void refresh().catch(() => {});
     } catch (error) {
       $('instanceFeedback').textContent = '保存失败 · ' + (error.message || error);
     } finally {
       instanceSaving = false;
       setInstanceDirty(instanceDirty);
-      updateInstanceSaveStatus();
+      if (cancelled) button.focus();
     }
   });
 }

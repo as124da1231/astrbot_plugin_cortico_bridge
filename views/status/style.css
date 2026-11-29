@@ -1888,10 +1888,15 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
 .instance-remove:hover { color: var(--danger); }
 .instance-manual textarea { width: 100%; margin-top: 5px; }
 .instance-actionbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 20px; min-height: 54px; border-top: 1px solid var(--line); background: var(--sheet-2); }
-.instance-actionbar p { font-size: 12px; color: var(--warn); margin: 0; }
+.instance-actionbar p { font-size: 12px; color: var(--ink-soft); margin: 0; }
 .instance-actionbar > div { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .instance-dialog { width: min(calc(100% - 24px), 470px); color: var(--ink); }
 .instance-dialog::backdrop { background: rgb(12 15 13 / .48); }
+.instance-delivery-hint { color: var(--ink-soft); font-size: 12px; line-height: 1.45; }
+.instance-confirm-scopes { margin: 12px 0; padding: 8px 12px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.instance-confirm-scopes legend { padding-inline: 4px; color: var(--ink-soft); font-size: 13px; }
+.instance-confirm-scope { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.instance-confirm-scope input:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 1080px) {

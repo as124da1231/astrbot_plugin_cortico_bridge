@@ -2,7 +2,7 @@
 
 <img src="./logo.png" width="88" alt="Coo 桥控制台" align="right">
 
-**当前版本 1.3.11，配套 Coo World 1.3.11**
+**当前版本 1.3.14，配套 Coo World 1.3.14**
 
 把 AstrBot 收到的 QQ 消息转给 [Cortico](https://github.com/Pal-AI-Lab/Cortico) 的人格，再把它的回复发回群里。  
 *Bridge QQ messages from AstrBot to [Cortico](https://github.com/Pal-AI-Lab/Cortico) persona and send replies back to QQ.*
@@ -10,11 +10,11 @@
 **分工**：AstrBot 保留 QQ 连接、账号、白名单和所有已有插件；Cortico 只负责「说什么」。  
 ***Division of work***: *AstrBot maintains QQ connections, accounts, whitelists, and all existing plugins; Cortico is only responsible for what to say.*
 
-Cortico 侧的配套扩展是 [`cortico-world-astrbot`](https://github.com/as124da1231/cortico-world-astrbot)，两端使用协议 v3。在 Coo「连接」页发起切换，开放完整模式需要 AstrBot 管理员查看范围并确认。
+Cortico 侧的配套扩展是 [`cortico-world-astrbot`](https://github.com/as124da1231/cortico-world-astrbot)，两端使用协议 v3。AstrBot 管理员在「Coo 桥控制台 → 实例接入」设置模式、会话权限和投递方式。
 
 项目地址：[as124da1231/astrbot_plugin_cortico_bridge](https://github.com/as124da1231/astrbot_plugin_cortico_bridge)。
 
-QQ 消息组件按原始顺序交给配套 Coo 扩展。引用可带适配器取到的原文，合并转发可逐层查看。Coo 可按需读取授权会话里仍能下载的语音原文件，文字转写由 AstrBot 的语音设置控制。
+消息组件按原始顺序交给配套 Coo 扩展。引用可带适配器取到的原文，合并转发可逐层查看。展开当前页时可一并获取图片、语音、普通文件和视频原件。可获取的原件依赖适配器和源文件的可用性，语音转写由 AstrBot 的语音设置控制。
 
 ### 实例接入与升级
 
@@ -23,6 +23,8 @@ QQ 消息组件按原始顺序交给配套 Coo 扩展。引用可带适配器取
 3. 由该用户发一条真实私聊完成绑定。安全模式只放行该主人私聊。需要群或频道、扩展私聊权限时，在当前实例选择完整模式，并确认共用 Coo 主会话的范围。
 
 升级到 1.3.12 后，桥会按 AstrBot 实例迁移原 QQ、Discord 的接入范围与已确认的私聊。只有旧 QQ 号码、没有保存真实私聊地址时，需要该主人再发一条私聊完成绑定。未启用过桥的新装不会自动放行同名实例。
+
+从桥内设置唤醒的旧版本升级后，请在 AstrBot 或原有唤醒插件设置唤醒词、称呼和全量接话规则。实例授权、会话名单和已绑定的主人私聊照常保留。
 
 收发使用 AstrBot 的原生消息事件。语音、附件和桌面主动发送取决于适配器能力。企业微信智能机器人使用原会话文字回包。固定 Webhook 发送没有原会话保证，桥不会用它给企微主动发送或回复。
 
@@ -35,28 +37,15 @@ QQ 消息组件按原始顺序交给配套 Coo 扩展。引用可带适配器取
 私聊：default:FriendMessage:100000001
 ```
 
-- 群范围：`group_scope` 为 `all` / `allowlist`；`group_allow` 接受 UMO 或旧群号，指定群模式下列表为空不能保存。
-- 群消息范围：`group_mode` 为 `mention` / `all`，默认 `mention`。
-- 私聊：`private_mode` 为 `off` / `allowlist` / `all`；`private_allow` 接受 UMO 或旧 QQ 号。
+- 群范围：`group_scope` 为 `all` / `allowlist`。指定会话名单为空时，该实例的群聊均未放行。
+- 私聊：`private_mode` 为 `owner` / `off` / `allowlist` / `all`。使用该实例最近会话列表添加 AstrBot 的原生 UMO。
 - 私聊仍受 QQ 好友关系限制：bot 和对方不是好友时，QQ 会拒绝私聊回复。
 
-### `mention` 会接哪些群消息
+### AstrBot 唤醒与消息投递
 
-默认 `group_mode=mention`，只有下面几种会被唤醒并**直接交给 Coo**：
+AstrBot 按原生唤醒设置和插件决定是否接话。指令和插件先运行。普通聊天进入 AstrBot 的 LLM 请求钩子后，桥尝试交给 Coo。桥已连接、会话已获授权、原生规则决定接话且 AstrBot 本地代理没有聊天模型可用时，桥会为这条事件临时提供一个本地提供商。Coo 接收后，AstrBot 在调用模型之前停止该轮。配置文件和当前会话的 AI 开关仍由 AstrBot 管理。
 
-- @ 了 bot；
-- 回复了 bot 的消息；
-- 正文里出现 `name_aliases` 里的称呼（例如 `Coo`、`库`）。
-
-不会接的情况：
-
-- `At(qq="all")`（@全体）不算点名，避免整群被唤醒；
-- `group_scope=allowlist` 时，不在 `group_allow` 里的群不进；
-- 群里没有点名 bot 的普通闲聊不进上下文；
-- 以 `wake_prefix`（默认 `/`）开头的消息、以及命中已注册指令名的消息，交给 AstrBot；
-- 桥没连上时一律不唤醒，消息照常留给 AstrBot。
-
-`all`：群里每条消息都交过去，由 Cortico 自己决定要不要开口；token 消耗也明显更高。
+在实例页面中，私聊和群聊／频道分别设置投递方式，默认「合批」。开启「抢占未输出的回复」需要确认该范围。新消息可能抢占 Coo 主会话正在生成且尚未输出的回复，包括桌面回复。由桥管理的不同 AstrBot 会话继续按现有队列顺序等待。安全模式只接入已绑定的主人私聊。
 
 ## 图片
 
@@ -99,7 +88,7 @@ WebSocket 单帧上限          16MB
 ## 已知边界
 
 - 语音转写、引用回复（`reply_to`）、状态工具目前只做过单测，没有实机用例。
-- 首次连接桥最多等 12 秒；超时先继续启动，桥在后台重连，不会拖住后面的扩展。
+- Coo 扩展在后台建立桥接连接，AstrBot 离线时 Coo 本机对话仍可启动。
 - 发送确认超时会标成「结果未知」，不会自动重试；要重发前先确认对方有没有收到。
 - 发图要求授权来自这一轮最后一条管理员消息；桌宠轮次和只收到通知的轮次不能复用旧授权。
 
@@ -144,8 +133,8 @@ AstrBot 自己的模型不参与这些轮次；桥没连上时插件什么都不
 | `bridge_platforms` | `default` | 只接管这些 AstrBot 平台；`webchat`/`console`/`default1` 等平台不会被拦截或推送 |
 | `group_scope` | `inherit` | 沿用旧群名单，也可选 `all` 全部群或 `allowlist` 指定群 |
 | `group_allow` | 空 | 指定群名单，一行一个 UMO 或旧群号；只在 `group_scope=allowlist` 时生效，空名单不能保存 |
-| `group_mode` | `inherit` | 沿用旧唤醒设置，也可选 `mention` 仅被叫到或 `all` 全部消息 |
-| `name_aliases` | 空 | 除 @ 之外算「叫到我」的称呼，例如 `Coo`、`库`；`mention` 下命中会唤醒并交给 Coo |
+| `instance_routes.<实例 ID>.private_trigger` | `debounce` | 私聊合批或选择 `preempt` 抢占未输出的回复 |
+| `instance_routes.<实例 ID>.group_trigger` | `debounce` | 已放行的群聊或频道的投递方式，完整模式生效 |
 | `listen_port` | `17999` | 桥监听的端口。WSS 代理场景下，公网只需访问代理入口 |
 | `listen_host` | `127.0.0.1` | 默认只允许本机连。直连时填写 Coo 可访问的地址，使用代理时填写代理可访问的地址 |
 | `token` | 空 | 握手校验。监听 `127.0.0.1` 时可以留空；监听任何非回环地址时必填，否则桥拒绝启动 |
@@ -162,7 +151,7 @@ AstrBot 自己的模型不参与这些轮次；桥没连上时插件什么都不
 | `private_admin_bypass` | 开 | 管理员即使不在私聊名单也能私聊 |
 | `private_deny` | `ignore` | 名单外私聊：`ignore` 静默 / `astrbot` 交回 AstrBot |
 
-在「实例接入」选中机器人后，可在完整模式下分别设置群聊与频道范围、唤醒方式、私聊范围和桌面权限。
+在「实例接入」选中机器人后，可配置私聊投递。完整模式还可分别设置群聊与频道范围、投递方式、私聊范围和桌面权限。
 
 ## 主人是谁
 
@@ -184,8 +173,8 @@ AstrBot 自己的模型不参与这些轮次；桥没连上时插件什么都不
 「连接与令牌」管理桥的接管开关、监听地址、发送上限和令牌。「实例接入」管理各机器人的主人、模式和会话范围。「共享能力」管理图片、语音和工具授权，「消息记录」可按实例筛选。日志级别在 AstrBot 的通用插件配置中调整。
 
 - 概览显示连接状态和流量计数。「消息记录」提供会话流水、工具回执和最近会话。
-- **群聊**：`group_scope` / `group_allow` / `group_mode`，可直接保存。
-- **私聊**：`private_mode` / `private_allow` / 管理员绕过。
+- **群聊与频道**：会话范围、名单和群聊投递方式。
+- **私聊**：私聊范围、名单和私聊投递方式。
 - **工具**：按来源插件分组，搜索工具名/参数/说明，按风险筛选，只看已选，组内全选。改完有固定保存条，可撤销；`Ctrl+S` 保存，`/` 聚焦搜索。停用的工具会标出来，最近用过的会带一个绿点。
 - **语音**：STT/TTS Provider 状态、允许 Coo 用语音说话、试听、发到最近的 QQ 会话。语音按配置的 provider id 取，不依赖 AstrBot 的全局 TTS/STT 开关；没开、没 Provider、太长或失败都会自动退回文字。
 - 两个维护按钮「重开监听 / 清空统计」留在页头；清空统计会一起清掉面板上的流水。
@@ -225,7 +214,7 @@ token 的复制 / 生成 / 清除都走 `POST /token`：
 |---|---|---|
 | `hello` | World → 插件 | `v`、`token`（兼容）、`capabilities.images` |
 | `ready` | 插件 → World | `v`、`channel`、`self`、`admins`、`tts`、`conversations[]`（最多 20 条最近会话） |
-| `msg` | 插件 → World | `umo`、`conv`、`sender`、`text`、`mentioned`、`images` / `image_errors`、通知用 `kind: "notice"` |
+| `msg` | 插件 → World | `umo`、`conv`、`sender`、`text`、`mentioned`、真人消息的 `deliveryTrigger`、`images` / `image_errors`、通知用 `kind: "notice"` |
 | `tick` | 插件 → World | `ts`（epoch 秒） |
 | `send` | World → 插件 | `rid`、`umo`（必填）、`conv`（UMO 的投影，可省略）、`text`、`replyTo`、`image`、`voice`、`at`（群 @，最多 10 个，支持 `all`） |
 | `ack` | 插件 → World | `rid`、`ok`、`voice`、失败时 `error`（英文 code）+ `note`（中文）、结果未知时 `uncertain` |

@@ -1,7 +1,7 @@
 """Cortico Bridge —— 把 AstrBot 的 QQ 会话接到 Cortico 的人格上。
 
 分工：
-- AstrBot 负责 QQ 连接、账号、白名单与所有指令类插件。
+- AstrBot 负责平台连接、账号、唤醒与原生指令。
 - Cortico 负责「说什么」。本插件把消息推过去，把它的回复发出去。
 
 模块划分：
@@ -10,7 +10,7 @@
 - main.py     策略层（谁该收到什么、什么时候拦管线、面板接口）
 
 一轮往返：
-    QQ 消息 → observer 放行（B 模式）→ on_llm_request 推 msg 帧 → stop_event
+    平台消息 → AstrBot 唤醒与插件处理 → 授权 → on_llm_request 移交 Coo
                                                   ↓
                               Cortico 想完，调 astrbot_send_message
                                                   ↓
@@ -66,13 +66,19 @@ from .bridge import (
     is_loopback_host,
     parse_umo,
 )
+from .bridge_provider import LocalBridgeProvider, native_local_chat
 from .deliver import Delivery
 from .message_segments import (
     LABELS,
+    MAX_COMPONENT_FILE_BYTES,
+    MAX_COMPONENT_FILES,
     READ_COMPONENT_TOOL,
+    AttachmentSource,
     ComponentReceipt,
     ComponentPage,
     annotate_images,
+    attachment_bytes,
+    attachment_payload,
     audio_suffix,
     download_qq_media,
     event_segments,
@@ -87,7 +93,7 @@ PLUGIN_NAME = "astrbot_plugin_cortico_bridge"
 # 跨插件热重载保存当前监听实例；模块被重新导入时 builtins 还在。
 _ACTIVE_SERVER_ATTR = "_cortico_bridge_active_server"
 
-# 非文字消息的占位说法，避免 B 模式下丢掉上下文
+# 非文字消息的占位说法
 COMPONENT_LABELS = {
     kind: label for kind, label in LABELS.items() if kind not in ("plain", "at")
 }
@@ -96,6 +102,7 @@ COMPONENT_LABELS = {
 MAX_IMAGES = 2
 # 对端不能读图、又没有视觉模型时，正文里要给出的明确原因。
 _IMAGE_NO_VISION = "对端模型不能读图，且没有可用的视觉模型转述"
+_DELIVERY_TRIGGERS = ("debounce", "preempt")
 
 
 def _s(value: Any) -> str:
@@ -178,6 +185,7 @@ class CorticoBridge(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
         self.context = context
+        self._local_bridge_provider = LocalBridgeProvider(context)
         self.config = config if config is not None else {}
         try:
             data_dir = str(StarTools.get_data_dir("astrbot_plugin_cortico_bridge"))
@@ -248,7 +256,7 @@ class CorticoBridge(Star):
                 ("instances", self.page_instances, ["GET", "POST"], "实例接入与授权"),
                 ("status", self.page_status, ["GET"], "桥的状态与配置"),
                 ("settings/connection", self.page_connection_settings, ["GET", "POST"], "监听与发送设置"),
-                ("settings/qq", self.page_qq_settings, ["GET", "POST"], "QQ 实例与唤醒称呼"),
+                ("settings/qq", self.page_qq_settings, ["GET", "POST"], "旧版 QQ 实例设置"),
                 ("settings/images", self.page_image_settings, ["GET", "POST"], "图片处理设置"),
                 ("access", self.page_access, ["GET", "POST"], "模式审批与桌面授权"),
                 ("groups", self.page_groups, ["GET", "POST"], "群聊接管设置"),
@@ -351,7 +359,7 @@ class CorticoBridge(Star):
             return {
                 "enabled": route.get("enabled") is True, "mode": mode,
                 "owner_id": _s(route.get("owner_id")), "group_scope": "allowlist",
-                "group_allow": route.get("channels", []), "group_mode": "mention",
+                "group_allow": route.get("channels", []),
                 "private_mode": "owner", "private_deny": "astrbot",
                 "legacy_owner_umo": _s(route.get("owner_umo")),
             }
@@ -367,12 +375,30 @@ class CorticoBridge(Star):
         return {
             "enabled": True, "mode": mode, "owner_id": owner,
             "group_scope": self._group_scope(), "group_allow": scoped(self._group_allow(), "group"),
-            "group_mode": self._group_mode(), "aliases": self._aliases(),
             "private_mode": self._private_mode(), "private_allow": scoped(self._private_allow(), "private"),
             "private_deny": self._private_deny(),
             "legacy_admin_bypass": self._admin_ids() if self._private_admin_bypass() else [],
             "legacy_admin_tools": self._admin_ids(),
         }
+
+    @staticmethod
+    def _delivery_trigger(policy: dict, kind: str) -> str:
+        return "preempt" if policy.get(f"{kind}_trigger") == "preempt" else "debounce"
+
+    @staticmethod
+    def _delivery_scope_active(policy: dict, kind: str) -> bool:
+        if policy.get("enabled") is not True:
+            return False
+        if kind == "group":
+            return policy.get("mode") == "full" and (
+                policy.get("group_scope") == "all" or bool(policy.get("group_allow"))
+            )
+        scope = policy.get("private_mode", "owner")
+        if policy.get("mode") != "full" or scope == "owner":
+            return bool(policy.get("owner_id"))
+        if scope == "allowlist":
+            return bool(policy.get("private_allow") or policy.get("legacy_admin_bypass"))
+        return scope == "all"
 
     def _instance_enabled(self, instance: str) -> bool:
         configured = self._configured_platforms().get(instance)
@@ -534,13 +560,6 @@ class CorticoBridge(Star):
             return [str(x).strip() for x in raw if str(x).strip()]
         return [x.strip() for x in _s(raw).replace("，", ",").split(",") if x.strip()]
 
-    def _group_mode(self) -> str:
-        """群消息范围：mention / all。旧配置按 observe_all 推导。"""
-        raw = self.config.get("group_mode")
-        if raw in (None, "", "inherit"):
-            return "all" if _as_bool(self.config.get("observe_all")) else "mention"
-        return "all" if _s(raw).strip().lower() == "all" else "mention"
-
     def _bridge_platforms(self) -> list[str]:
         """只接管这些 AstrBot 平台；其他平台（webchat/console/default1 等）完全不碰。"""
         raw = self.config.get("bridge_platforms", ["default"])
@@ -592,11 +611,16 @@ class CorticoBridge(Star):
             if not adapter:
                 continue
             capabilities = self._instance_capabilities(instance)
+            enabled = self._instance_enabled(instance)
+            policy = self._instance_policy(instance)
+            triggers = {f"{kind}Trigger": self._delivery_trigger(policy, kind)
+                        for kind in ("private", "group") if enabled and self._delivery_scope_active(policy, kind)}
             result.append({"id": instance, "channel": self._adapter_channel(instance),
                            "adapterType": adapter, "name": _s(item.get("name")) or instance,
-                           "enabled": self._instance_enabled(instance),
+                           "enabled": enabled,
                            "ownerBound": bool(self._instance_owner(instance)[1]),
-                           **({"mode": self._instance_policy(instance).get("mode", "safe"),
+                           **triggers,
+                           **({"mode": policy.get("mode", "safe"),
                                "astrbotEnabled": item.get("enable") is not False,
                                "desktopOwner": instance in desktop_instances,
                                 "replySupported": capabilities["reply"],
@@ -723,18 +747,17 @@ class CorticoBridge(Star):
             ):
                 return True
 
-        # 保留显式指令入口：即使拼错或禁用了指令，也不把原文和参数交给模型。
-        # 前缀取自此事件的配置；它无需用于识别已匹配的指令或无前缀正文。
+        # 保留当前配置文件的显式斜杠指令入口。其他唤醒前缀是否进入聊天，
+        # 由 AstrBot 的处理器匹配和 LLM 流程决定。
         configured = config.get("wake_prefix", ["/"])
         if isinstance(configured, str):
             configured = [configured]
         if not isinstance(configured, (list, tuple)):
             configured = ["/"]
-        prefixes = tuple(item for item in configured if isinstance(item, str) and item)
-        return bool(prefixes) and (
-            self._raw_message_text(event).lstrip().startswith(prefixes)
-            or event.get_message_str().lstrip().startswith(prefixes)
-        )
+        if "/" not in configured:
+            return False
+        text = self._raw_message_text(event) or event.get_message_str()
+        return text.lstrip().startswith("/")
 
     async def _astrbot_llm_enabled(self, event: AstrMessageEvent) -> bool:
         from astrbot.core.star.session_llm_manager import SessionServiceManager
@@ -779,12 +802,6 @@ class CorticoBridge(Star):
         sender = _s(event.get_sender_id())
         return (sender in policy.get("legacy_admin_bypass", []) and self._is_admin(event)
                 or self._matches_scope(event, policy.get("private_allow", [])))
-
-    def _aliases(self) -> list[str]:
-        raw = self.config.get("name_aliases", "")
-        if isinstance(raw, list):
-            return [str(x).strip() for x in raw if str(x).strip()]
-        return [x.strip() for x in _s(raw).replace("，", ",").split(",") if x.strip()]
 
     def _max_sends(self) -> int:
         try:
@@ -932,16 +949,13 @@ class CorticoBridge(Star):
             self._commit_config({"bridge_mode": self.server.mode})
         token = self._token_value()
         logger.info(
-            "Cortico Bridge: 启动 —— enabled=%s, 监听=%s:%s, token=%s, "
-            "B模式=%s, 群=%s, 称呼=%r"
+            "Cortico Bridge: 启动 —— enabled=%s, 监听=%s:%s, token=%s, 模式=%s"
             % (
                 self.config.get("enabled", False),
                 self.server.host,
                 self.server.port,
                 f"<{len(token)} chars>" if token else "<empty>",
-                self._group_mode(),
-                self._group_scope() + ":" + ",".join(self._group_allow()),
-                self.config.get("name_aliases", ""),
+                self.server.mode,
             )
         )
         logger.info(
@@ -968,6 +982,7 @@ class CorticoBridge(Star):
         await self.server.start()
 
     async def terminate(self):
+        self._local_bridge_provider.close()
         self.delivery.flush()
         await self.server.stop()
         if getattr(builtins, _ACTIVE_SERVER_ATTR, None) is self.server:
@@ -1141,70 +1156,177 @@ class CorticoBridge(Star):
         page = self._message_segments.get(message_key)
         if not page:
             return False, "这条消息没有组件记录"
-        segments, deferred_media = page.segments, page.media
-        node_message_id = ""
+        include_media = args.get("include_media")
+        reference_id = _s(getattr(source.message_obj, "message_id", "") or getattr(source.message_obj, "id", ""))
+        inherited_id = ""
         for depth, index in enumerate(path):
-            if index > len(segments):
+            if index > len(page.segments):
                 return False, "该位置没有组件"
-            segment = segments[index - 1]
-            segments = segment.get("children", [])
-            total = len(segments)
-            if segment["type"] == "node":
-                node_message_id = segment["fields"].get("id", "")
-            reference = forward_id(segment)
-            if reference and not segments:
-                if segment["type"] == "json":
-                    # JSON cards are user-editable. Ask the adapter about the QQ
-                    # message already observed, never about a card-supplied ID.
-                    reference = node_message_id if depth else _s(
-                        getattr(source.message_obj, "message_id", "")
-                        or getattr(source.message_obj, "id", "")
-                    )
-                if not reference or not hasattr(source, "bot"):
-                    return False, "适配器没有提供可查看的转发内容"
-                key = (scope, message_id, reference)
-                if key not in self._forward_pages:
-                    try:
-                        self._forward_pages[key] = await fetch_forward(
-                            source.bot, reference, source.get_self_id()
-                        )
-                    except Exception:  # noqa: BLE001
-                        return False, "QQ 暂时取不到这条转发，可能已过期或适配器不支持"
-                page = self._forward_pages[key]
-                segments, total, deferred_media = page.segments, page.total, page.media
-                self._forward_pages.move_to_end(key)
-                while len(self._forward_pages) > 8:
-                    self._forward_pages.popitem(last=False)
+            segment = page.segments[index - 1]
+            inherited_id = page.origins.get(id(segment), inherited_id)
+            try:
+                page = await self._component_children(
+                    source, message_key, page, segment, inherited_id if depth else reference_id,
+                )
+            except ValueError as error:
+                return False, str(error)
 
-        if not segments:
-            if media_url := deferred_media.get(id(segment)):
+        if not page.segments:
+            if not self._event_allowed(source):
+                return False, "消息所在会话已停用"
+            attachment = page.media.get(id(segment))
+            if isinstance(attachment, AttachmentSource) and include_media is True:
+                detail = render_detail(segment, path)
+                file, note = await self._read_component_file(segment, attachment, source, scope, MAX_COMPONENT_FILE_BYTES)
+                if not self._event_allowed(source):
+                    return False, "消息所在会话已停用"
+                return True, ComponentReceipt(f"{detail}\n{note}", files=[file] if file else [])
+            if isinstance(attachment, str) and (include_media is not False or args.get("audio_file") is True):
                 if segment["type"] == "record":
-                    return True, await self._read_voice(segment, media_url, source, file_only=args.get("audio_file") is True)
-                return True, await self._read_deferred_media(segment, media_url, source)
+                    result = await self._read_voice(segment, attachment, source, file_only=args.get("audio_file") is True)
+                else:
+                    result = await self._read_deferred_media(segment, attachment, source)
+                return (True, result) if self._event_allowed(source) else (False, "消息所在会话已停用")
             if segment["type"] == "record" and args.get("audio_file") is True:
                 return False, "QQ 未提供这条语音的可读取原件"
             return True, render_detail(segment)
         start = args.get("offset", 0)
         start = max(0, start) if type(start) is int else 0
-        if start >= len(segments):
+        if start >= len(page.segments):
             return True, "已读到本次可获取内容的末尾"
         lines = []
         size = 0
-        for index, item in enumerate(segments[start:start + 8], start + 1):
+        for index, item in enumerate(page.segments[start:start + 8], start + 1):
             entry = render_detail(item, (*path, index))[:2300]
             if size + len(entry) > 3450:
                 break
             lines.append(entry)
             size += len(entry) + 1
         seen = start + len(lines)
-        footer = f"第 {start + 1}–{seen} 条，共 {total} 条"
-        if seen < len(segments):
+        footer = f"第 {start + 1}–{seen} 条，共 {page.total} 条"
+        if seen < len(page.segments):
             footer += f"。下一页 offset={seen}"
-        if len(segments) < total:
-            footer += f"。QQ 内容读取上限为 {len(segments)} 条"
-        return True, "\n".join([footer, *lines])
+        if len(page.segments) < page.total:
+            footer += f"。内容读取上限为 {len(page.segments)} 条"
+        text = "\n".join([footer, *lines])
+        if include_media is True:
+            children = [(item, (*path, index), page, inherited_id)
+                        for index, item in enumerate(page.segments[start:seen], start + 1)]
+            result = await self._read_container_media(text, children, source, message_key)
+            return (True, result) if self._event_allowed(source) else (False, "消息所在会话已停用")
+        return (True, text) if self._event_allowed(source) else (False, "消息所在会话已停用")
 
-    async def _read_voice(self, segment: dict, url: str, source, *, file_only: bool) -> str | ComponentReceipt:
+    async def _component_children(self, source, message_key, page, segment, message_reference):
+        children = segment.get("children", [])
+        reference = forward_id(segment)
+        if children or not reference:
+            return ComponentPage(children, len(children), page.media, page.origins)
+        # Rich cards can contain user-supplied resource strings. Query only
+        # AstrBot's observed message identity for those cards.
+        if segment["type"] == "json":
+            reference = message_reference
+        route = parse_umo(message_key[0])
+        if not reference or not route or self._adapter_channel(route[0]) != "qq" or not hasattr(source, "bot"):
+            raise ValueError("适配器没有提供可查看的转发内容")
+        key = (*message_key, reference)
+        if key not in self._forward_pages:
+            try:
+                self._forward_pages[key] = await fetch_forward(source.bot, reference, source.get_self_id())
+            except Exception:  # noqa: BLE001 - Do not expose adapter download credentials.
+                raise ValueError("暂时取不到这条转发，可能已过期或适配器不支持") from None
+        loaded = self._forward_pages[key]
+        self._forward_pages.move_to_end(key)
+        while len(self._forward_pages) > 8:
+            self._forward_pages.popitem(last=False)
+        return loaded
+
+    async def _read_component_file(self, segment, attachment, source, scope, max_bytes):
+        label = LABELS[segment["type"]]
+        size = segment["fields"].get("size", "")
+        if size.isascii() and size.isdigit() and int(size) > max_bytes:
+            return None, f"[{label}] 超过本次读取的大小上限。"
+        if (self.server.capabilities or {}).get("component_files") is not True:
+            return None, f"[{label}] 当前 Coo 未声明接收此类附件的能力。"
+        route = parse_umo(scope)
+        if not route:
+            return None, f"[{label}] 原会话不可用。"
+        try:
+            data = await attachment_bytes(attachment, source, self._adapter_channel(route[0]), route[1], route[2], max_bytes)
+            file = attachment_payload(segment["type"], segment["fields"].get("name"), data)
+        except Exception:  # noqa: BLE001 - References may contain signed URLs or local paths.
+            return None, f"[{label}] 原件暂不可读，可能已过期、超过大小上限或适配器只提供资料。"
+        return file, f"[{label}] 已附原件。"
+
+    async def _read_container_media(self, text, children, source, message_key):
+        receipt = ComponentReceipt(text)
+        pending = deque(children)
+        remaining = MAX_COMPONENT_FILE_BYTES
+        attempts = 0
+        notes = []
+        seen = set()
+        included = 0
+        try:
+            async with asyncio.timeout(20):
+                while pending and attempts < 6 and remaining and included < MAX_COMPONENT_FILES:
+                    segment, path, page, message_reference = pending.popleft()
+                    reference = page.origins.get(id(segment), message_reference)
+                    if len(path) > 6 or not self._event_allowed(source):
+                        continue
+                    address = ".".join(map(str, path))
+                    if segment.get("children") or forward_id(segment):
+                        attempts += not bool(segment.get("children"))
+                        try:
+                            nested = await self._component_children(source, message_key, page, segment, reference)
+                        except ValueError as error:
+                            notes.append(f"{address} {error}")
+                            continue
+                        pending.extendleft((item, (*path, index), nested, reference)
+                                           for index, item in reversed(list(enumerate(nested.segments[:8], 1))))
+                        continue
+                    attachment = page.media.get(id(segment))
+                    if segment["fields"].get("media_state") == "attached" or not attachment:
+                        continue
+                    if isinstance(attachment, AttachmentSource):
+                        attempts += 1
+                        item, note = await self._read_component_file(segment, attachment, source, message_key[0], remaining)
+                    elif segment["type"] == "image":
+                        attempts += 1
+                        result = await self._read_deferred_media(segment, attachment, source, max_bytes=remaining)
+                        item = result.images[0] if isinstance(result, ComponentReceipt) and result.images else None
+                        note = result.text if isinstance(result, ComponentReceipt) else result
+                    elif segment["type"] == "record" and receipt.audio is None:
+                        attempts += 1
+                        result = await self._read_voice(segment, attachment, source, file_only=True, max_bytes=remaining)
+                        item = result.audio if isinstance(result, ComponentReceipt) else None
+                        note = result.text if isinstance(result, ComponentReceipt) else result
+                    else:
+                        continue
+                    if item:
+                        encoded = item["base64"]
+                        raw_size = len(encoded) * 3 // 4 - (len(encoded) - len(encoded.rstrip("=")))
+                        if raw_size > remaining or encoded in seen:
+                            continue
+                        seen.add(encoded)
+                        remaining -= raw_size
+                        included += 1
+                        if isinstance(attachment, AttachmentSource):
+                            receipt.files.append(item)
+                        elif segment["type"] == "image":
+                            receipt.images.append(item)
+                        else:
+                            receipt.audio = item
+                    notes.append(f"{address} {note}")
+        except TimeoutError:
+            notes.append("部分原件读取超时。")
+        if pending:
+            notes.append("本次最多附 2 个、合计 6 MiB 的原件。其余可按组件位置读取。")
+        if notes:
+            receipt.text = "\n".join([text[:2800], "媒体读取结果", *notes])[:3900]
+        return receipt
+
+    async def _read_voice(
+        self, segment: dict, url: str, source, *, file_only: bool, max_bytes: int = MAX_COMPONENT_FILE_BYTES,
+    ) -> str | ComponentReceipt:
         attachment = (self.server.capabilities or {}).get("component_audio") is True
         if file_only and not attachment:
             return "[语音] 当前 Coo 未声明接收语音原件的能力。"
@@ -1212,9 +1334,9 @@ class CorticoBridge(Star):
             return "[语音] AstrBot 当前未开启语音转写。"
 
         try:
-            data = await download_qq_media(url, 6 * 1024 * 1024)
+            data = await download_qq_media(url, max_bytes)
         except Exception:  # noqa: BLE001 - never return a signed QQ URL in the receipt
-            return "[语音] QQ 音频暂时取不到，可能已过期或超过 6 MiB。"
+            return "[语音] QQ 音频暂时取不到，可能已过期或超过本次读取的大小上限。"
         suffix = audio_suffix(data)
         mime = {".silk": "audio/silk", ".amr": "audio/amr", ".ogg": "audio/ogg",
                 ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(suffix)
@@ -1239,7 +1361,9 @@ class CorticoBridge(Star):
             note += " AstrBot 未返回转写。" if self._stt_enabled() else " AstrBot 当前未开启语音转写。"
         return ComponentReceipt(note, audio={"mime": mime, "base64": base64.b64encode(data).decode("ascii")})
 
-    async def _read_deferred_media(self, segment: dict, url: str, source) -> str | ComponentReceipt:
+    async def _read_deferred_media(
+        self, segment: dict, url: str, source, *, max_bytes: int = MAX_COMPONENT_FILE_BYTES,
+    ) -> str | ComponentReceipt:
         plan = self.image_plan(source)
         if not plan["native"] and not plan["describe"]:
             reason = _IMAGE_NO_VISION if plan["reason"] == "peer_text_only" else "已关闭图片处理"
@@ -1247,7 +1371,7 @@ class CorticoBridge(Star):
         if plan["native"] and not (self.server.capabilities or {}).get("component_media"):
             return "[图片] 当前 Coo 不支持从组件回执读取图片。"
         try:
-            raw = await download_qq_media(url, 6 * 1024 * 1024)
+            raw = await download_qq_media(url, max_bytes)
             if not (raw.startswith((b"\xFF\xD8\xFF", b"\x89PNG\r\n\x1A\n", b"GIF87a", b"GIF89a"))
                     or raw.startswith(b"RIFF") and raw[8:12] == b"WEBP"):
                 return "[图片] QQ 返回了暂不支持的图片格式。"
@@ -1261,7 +1385,7 @@ class CorticoBridge(Star):
             return "[图片] QQ 原图暂时取不到，可能已过期。"
         if not b64:
             return f"[图片] {reason or 'QQ 暂未返回原图'}。"
-        if len(b64) > MAX_IMAGE_B64:
+        if len(b64) > min(MAX_IMAGE_B64, 4 * ((max_bytes + 2) // 3)):
             return "[图片] 原图超过读取大小上限。"
         return ComponentReceipt(
             "[图片：动图已按 3×3 帧拼图]" if montage else "[QQ 转发图片]",
@@ -1379,7 +1503,7 @@ class CorticoBridge(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-sys.maxsize)
     async def observe_all_messages(self, event: AstrMessageEvent):
-        """在 AstrBot 指令和插件之后判定接入；点名群聊和通知可以直推。"""
+        """在 AstrBot 指令和插件之后处理绑定、通知与接入授权。"""
         if not self.config.get("enabled", False):
             return
         if event.is_stopped():
@@ -1393,7 +1517,6 @@ class CorticoBridge(Star):
         if not self._platform_allowed(event):
             return
         platform = _s(event.get_platform_id())
-        policy = self._instance_policy(platform)
         notice, ref = self._notice_text(event)
         already_replied = getattr(event, "_has_send_oper", False)
         if not notice and not already_replied and (
@@ -1414,46 +1537,34 @@ class CorticoBridge(Star):
                 event.stop_event()
             return
 
-        # 桥没连上时不要强制唤醒：否则 AstrBot 自己的模型会接管整个群，
-        # Cortico 一断就开始刷屏。
+        # 离线时由 AstrBot 接着处理已经唤醒的聊天。
         if not self.server.connected or already_replied:
             return
 
-        # 私聊和 B 模式群消息只做标记；真正推送留到 LLM 层。
-        # 这样指令和「自己轮询」的插件可以先执行并 stop，Coo 不会抢在它们前面。
-        if event.is_private_chat():
-            if not self._event_allowed(event):
-                if policy.get("private_deny") == "ignore":
-                    event.stop_event()
-                return
-            event.set_extra("_cortico_llm_owned", "private")
+        if not self._event_allowed(event):
+            if event.is_private_chat() and self._instance_policy(platform).get("private_deny") == "ignore":
+                event.stop_event()
             return
 
-        # A-1：先过群名单，再过 mention 门；别名与回复也算点名。
-        # AstrBot 4.29.1 的 ProcessStage 在 activated handlers 全部执行完后才
-        # 读 is_at_or_wake_command；本 handler priority=-sys.maxsize 最后执行，
-        # 所以这里晚设置有效。真正起作用的是 is_at_or_wake_command，不是 is_wake。
-        if not self._group_allowed(event):
-            return
-        if policy.get("group_mode", "mention") == "mention":
-            text = self._raw_message_text(event) or event.get_message_str()
-            if not self._is_called_for_wake(event, text):
-                return
-            # 直推绕过 AgentRequestSubStage，沿用它的配置文件和会话两道检查。
-            if not await self._astrbot_llm_enabled(event):
-                return
-            event.is_at_or_wake_command = True
-            event.set_extra("_cortico_llm_owned", "group")
-            # 事件层直接推送是主路径，不依赖管线顺序；成功的 _push_event 会
-            # 先置 _cortico_pushed 再 stop，on_llm_request 不会二次推送。
-            if event.is_stopped():
-                return
-            await self._push_event(event)
-            return
+        # 标记仅代表会话授权。是否进入 LLM 钩子由 AstrBot 的唤醒流程决定。
+        event.set_extra("_cortico_llm_owned", True)
+        await self._prepare_local_bridge_provider(event, config)
 
-        # all：仍走 LLM 路径，不在这里直接推。
-        event.is_at_or_wake_command = True
-        event.set_extra("_cortico_llm_owned", "group")
+    async def _prepare_local_bridge_provider(self, event: AstrMessageEvent, config: dict) -> None:
+        provider = getattr(self, "_local_bridge_provider", None)
+        if provider is None or event.get_extra("selected_provider") is not None:
+            return
+        try:
+            if (native_local_chat(event, config)
+                    and await self._astrbot_llm_enabled(event)
+                    and await provider.native_provider_missing(event)
+                    and self.config.get("enabled", False) and self.server.connected
+                    and not event.is_stopped() and not getattr(event, "_has_send_oper", False)
+                    and self._event_allowed(event)
+                    and native_local_chat(event, self.context.get_config(umo=event.unified_msg_origin) or {})):
+                provider.select(event)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Cortico Bridge: 无法准备本地接力提供商（%s）", type(exc).__name__)
 
     @filter.on_llm_request(priority=sys.maxsize)
     async def on_llm_request(self, event: AstrMessageEvent, req):
@@ -1465,9 +1576,9 @@ class CorticoBridge(Star):
         if not self.server.connected:
             logger.info("Cortico Bridge: Cortico 没连上，本轮交给 AstrBot")
             return
-        if not _s(event.get_extra("_cortico_llm_owned", "")).strip():
+        if event.get_extra("_cortico_llm_owned") is not True:
             return
-        # 事件层已经直接推过（或已经停掉这一轮）就不再推第二次。
+        # 当前事件已经移交或已处理时跳过重复调用。
         if event.is_stopped() or bool(event.get_extra("_cortico_pushed", False)):
             return
         await self._push_event(event)
@@ -1487,11 +1598,13 @@ class CorticoBridge(Star):
         quoted_images = [] if supports_segments else None
         quoted_records = [] if supports_segments else None
         deferred_media = {}
+        component_origins = {}
         if text is None:
             text = await self._message_text(event, media_text)
         segments = event_segments(
             event, self._raw_message(event), media_text, quoted_images, quoted_records,
             deferred_media if supports_segments else None,
+            onebot_files=self._adapter_channel(platform_id) == "qq", origins=component_origins,
         )
         if not text and not segments:
             return False
@@ -1533,7 +1646,7 @@ class CorticoBridge(Star):
             "conv": {"kind": conv_kind, "id": conv_id, "name": conv_name},
             "sender": {"id": event.get_sender_id(), "name": event.get_sender_name()},
             "text": text,
-            "mentioned": self._is_called(event, text),
+            "mentioned": self._is_directly_mentioned(event),
             "platform": platform_id,
             "role": "admin" if is_admin else "member",
             "owner": self._is_owner_private(event),
@@ -1573,8 +1686,11 @@ class CorticoBridge(Star):
         # lookup with the frame and remove it if delivery failed.
         message_key = (frame["umo"], msg_id)
         self._turns[message_key] = (time.time(), event)
-        self._message_segments[message_key] = ComponentPage(segments, len(segments), deferred_media)
-        delivery = await self.server.offer_message(frame) if llm_enabled and self._event_allowed(event) else "declined"
+        self._message_segments[message_key] = ComponentPage(segments, len(segments), deferred_media, component_origins)
+        delivery = "declined"
+        if llm_enabled and self._event_allowed(event):
+            frame["deliveryTrigger"] = self._delivery_trigger(self._instance_policy(platform_id), conv_kind)
+            delivery = await self.server.offer_message(frame)
         if delivery == "declined":
             if llm_enabled:
                 logger.warning("Cortico Bridge: 推送失败，本轮交给 AstrBot")
@@ -1586,9 +1702,9 @@ class CorticoBridge(Star):
                 self._fallback_seen.pop(fallback_key, None)
             return False
 
-        # R1：push 成功后立刻置位，再写 UI/广播/日志/stop。后面任何一步抛错，
-        # on_llm_request 都不会再推一次；push=False 时没有置位，允许它重试。
+        # Coo 已接受或结果不确定时立即阻止第二个模型回复，随后记录界面状态。
         event.set_extra("_cortico_pushed", True)
+        event.stop_event()
         self.stats["pushed"] += 1
         if delivery == "unknown":
             self.stats["delivery_unknown"] = self.stats.get("delivery_unknown", 0) + 1
@@ -1623,7 +1739,6 @@ class CorticoBridge(Star):
             )
         )
 
-        event.stop_event()
         if message_key in self._turns:
             self._turns.move_to_end(message_key)
             while len(self._turns) > 100:
@@ -2304,32 +2419,13 @@ class CorticoBridge(Star):
             self._fallback_seen.pop(first_key, None)
         return False
 
-    def _is_called_for_wake(self, event: AstrMessageEvent, text: str) -> bool:
-        """mention 模式是否点名：@ 自己 / 回复自己 / 正文命中别名。
-
-        `At(qq="all")`（@全体）不算点名，避免整群被唤醒；`_is_called` 写帧里的
-        `mentioned` 用同一口径。
-        """
+    def _is_directly_mentioned(self, event: AstrMessageEvent) -> bool:
+        """消息元数据仅记录指向机器人自身的 AstrBot At 组件。"""
         self_id = _s(event.get_self_id())
-        policy = self._instance_policy(_s(event.get_platform_id()))
-        with contextlib.suppress(Exception):
-            native_mention = getattr(event, "is_mentioned", None)
-            if callable(native_mention) and native_mention():
-                return True
-            for comp in event.get_messages():
-                name = type(comp).__name__
-                if name == "At":
-                    qq = _s(getattr(comp, "qq", ""))
-                    if qq and qq != "all" and qq == self_id:
-                        return True
-                elif name == "Reply" and self_id:
-                    if _s(getattr(comp, "sender_id", "")) == self_id:
-                        return True
-        return any(a in text for a in policy.get("aliases", []))
-
-    def _is_called(self, event: AstrMessageEvent, text: str) -> bool:
-        """有没有真的叫到名字；@ 自己、回复自己、正文里出现配置的称呼。"""
-        return self._is_called_for_wake(event, text)
+        return bool(self_id and self_id != "all" and any(
+            type(comp).__name__ == "At" and _s(getattr(comp, "qq", "")) == self_id
+            for comp in event.get_messages()
+        ))
 
     def _message_id(self, event: AstrMessageEvent) -> str:
         # 真实平台 id 原样使用，按 120s 去重。
@@ -2383,17 +2479,14 @@ class CorticoBridge(Star):
                 ),
                 "uptime": self._uptime(),
                 "enabled": bool(self.config.get("enabled", False)),
-                "observeAll": self._group_mode() == "all",
                 "groups": self._group_allow() if self._group_scope() == "allowlist" else [],
                 "groupScope": self._group_scope(),
                 "groupAllow": self._group_allow(),
-                "groupMode": self._group_mode(),
                 "bridgePlatforms": self._bridge_platforms(),
                 "privateMode": self._private_mode(),
                 "privateAllow": self._private_allow(),
                 "privateAdminBypass": self._private_admin_bypass(),
                 "privateDeny": self._private_deny(),
-                "aliases": self._aliases(),
                 "host": self.server.host,
                 "port": self.server.port,
                 "loopback": is_loopback_host(self.server.host),
@@ -2490,7 +2583,7 @@ class CorticoBridge(Star):
         old = {key: self.config.get(key, missing) for key in changes}
         permission_keys = {
             "instance_routes", "instance_policy_migrated", "owner_tool_qq", "owner_platform", "owner_sessions", "desktop_tools_enabled", "desktop_send_targets", "discord_routes",
-            "bridge_platforms", "name_aliases", "group_scope", "group_allow", "group_mode", "observe_all", "observe_groups",
+            "bridge_platforms", "group_scope", "group_allow", "observe_groups",
             "private_mode", "private_allow", "private_admin_bypass", "private_deny", "tools_allow", "tools_risks",
         }
         permissions_changed = any(key in permission_keys and old[key] != value for key, value in changes.items())
@@ -2615,14 +2708,15 @@ class CorticoBridge(Star):
             fields = {
                 "enabled": policy.get("enabled") is True, "mode": policy.get("mode", "safe"),
                 "owner_id": owner, "group_scope": policy.get("group_scope", "allowlist"),
-                "group_allow": policy.get("group_allow", []), "group_mode": policy.get("group_mode", "mention"),
+                "group_allow": policy.get("group_allow", []), "group_trigger": self._delivery_trigger(policy, "group"),
                 "private_mode": policy.get("private_mode", "owner"), "private_allow": policy.get("private_allow", []),
-                "private_deny": policy.get("private_deny", "astrbot"), "aliases": policy.get("aliases", []),
+                "private_deny": policy.get("private_deny", "astrbot"), "private_trigger": self._delivery_trigger(policy, "private"),
                 "desktop_tools": policy.get("desktop_tools") is True, "desktop_targets": policy.get("desktop_targets", []),
             }
             rows.append({**route, "policy": fields, "ownerUmo": bound,
                          "version": self._approval_scope_version({"policy": policy, "ownerUmo": bound, "adapter": route["adapterType"]}),
                          "capabilities": self._instance_capabilities(instance),
+                         "legacyPrivateAccess": bool(policy.get("legacy_admin_bypass")),
                          "sessions": [item for item in reversed(observed.values()) if item["instance"] == instance]})
         return {"instances": rows, "admins": self._admin_ids(), "synced": self.server.connected}
 
@@ -2647,12 +2741,17 @@ class CorticoBridge(Star):
                     raise ValueError("开关设置格式不正确。")
                 policy[key] = fields[key]
         for key, choices in {
-            "mode": ("safe", "full"), "group_scope": ("all", "allowlist"), "group_mode": ("mention", "all"),
+            "mode": ("safe", "full"), "group_scope": ("all", "allowlist"),
             "private_mode": ("owner", "off", "allowlist", "all"), "private_deny": ("ignore", "astrbot"),
         }.items():
             if key in fields:
                 if fields[key] not in choices:
                     raise ValueError("实例模式或会话范围不正确。")
+                policy[key] = fields[key]
+        for key in ("private_trigger", "group_trigger"):
+            if key in fields:
+                if fields[key] not in _DELIVERY_TRIGGERS:
+                    raise ValueError("消息投递方式须为合批或抢占未输出的回复。")
                 policy[key] = fields[key]
         if policy["enabled"] and not row["capabilities"]["reply"]:
             raise ValueError("该实例配置了固定 Webhook 回复，无法按原会话安全回包。")
@@ -2663,8 +2762,6 @@ class CorticoBridge(Star):
         if owner in ("unknown", "default_user"):
             raise ValueError("主人用户 ID 无效。")
         policy["owner_id"] = owner
-        if "aliases" in fields:
-            policy["aliases"] = self._setting_items(fields["aliases"], "唤醒称呼")
         for key, kind in (("group_allow", "group"), ("private_allow", "private"), ("desktop_targets", "")):
             if key not in fields:
                 continue
@@ -2687,8 +2784,10 @@ class CorticoBridge(Star):
             raise ValueError("桌面主人工具需要该实例的主人同时属于 AstrBot 管理员。")
         if fields.get("desktop_tools") is True and not current["desktop_tools"] and (owner_changed or not row["ownerUmo"]):
             raise ValueError("请先完成主人私聊绑定，再授权桌面主人工具。")
+        access_changed = any(policy[key] != value for key, value in current.items()
+                             if key not in ("private_trigger", "group_trigger"))
         opens = policy["enabled"] and (not current["enabled"] or owner_changed or (
-            policy["mode"] == "full" and policy != current
+            policy["mode"] == "full" and access_changed
         ))
         if opens and payload.get("confirmed") is not True:
             raise ValueError("请确认本实例的开放范围及共用 Coo 主会话的影响。")
@@ -2696,6 +2795,14 @@ class CorticoBridge(Star):
         for key in ("legacy_admin_bypass", "legacy_admin_tools"):
             if key in old:
                 policy[key] = old[key]
+        confirm_preempt = payload.get("confirmPreempt")
+        for kind, label in (("private", "私聊"), ("group", "群聊或频道")):
+            if (self._delivery_trigger(policy, kind) == "preempt"
+                    and self._delivery_scope_active(policy, kind)
+                    and (self._delivery_trigger(old, kind) != "preempt"
+                         or not self._delivery_scope_active(old, kind))):
+                if not isinstance(confirm_preempt, dict) or confirm_preempt.get(kind) is not True:
+                    raise ValueError(f"请确认开启{label}抢占，以及它对 Coo 主会话当前回复的影响。")
         if not self._commit_config({"instance_routes": {**self._instance_policies(), instance: policy},
                                     "owner_sessions": sessions}):
             raise ValueError("保存授权失败。正在发送或调用工具时请稍后重试。")
@@ -2717,7 +2824,7 @@ class CorticoBridge(Star):
 
     def _qq_settings(self) -> dict:
         return {
-            "platforms": self._bridge_platforms(), "aliases": self._aliases(), "mode": self.server.mode,
+            "platforms": self._bridge_platforms(), "mode": self.server.mode,
             "instances": [
                 {"id": key, "enabled": item.get("enable") is not False}
                 for key, item in self._configured_platforms().items() if item.get("type") == "aiocqhttp"
@@ -2734,11 +2841,10 @@ class CorticoBridge(Star):
             return error_response("请求格式不正确。", status_code=400)
         try:
             platforms = self._setting_items(payload.get("platforms"), "QQ 实例")
-            aliases = self._setting_items(payload.get("aliases"), "唤醒称呼")
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         current = self._qq_settings()
-        if self._settings_changed(payload, current, "platforms", "aliases"):
+        if self._settings_changed(payload, current, "platforms"):
             return error_response("QQ 设置已在别处修改，请重新打开控制台后再保存。", status_code=409)
         added = set(platforms) - set(current["platforms"])
         available = {item["id"] for item in current["instances"]}
@@ -2747,9 +2853,9 @@ class CorticoBridge(Star):
         owner_platform = self._qq_owner_instance() if self.config.get("owner_tool_qq") else ""
         if owner_platform and owner_platform not in platforms:
             return error_response("请先调整主人私聊绑定，再移除此 QQ 实例。", status_code=409)
-        if (added or self.server.mode == "full" and set(aliases) - set(current["aliases"])) and payload.get("confirmed") is not True:
-            return error_response("请确认新增的实例或称呼可以触发 Coo。", status_code=409)
-        changes = {"bridge_platforms": platforms, "name_aliases": aliases}
+        if added and payload.get("confirmed") is not True:
+            return error_response("请确认新增实例的接入范围。", status_code=409)
+        changes = {"bridge_platforms": platforms}
         if owner_platform and not self.config.get("owner_platform") and len(platforms) > 1:
             changes["owner_platform"] = owner_platform
         if not self._commit_config(changes):
@@ -2829,7 +2935,6 @@ class CorticoBridge(Star):
             "platforms": self._bridge_platforms(),
             "groupScope": self._group_scope(),
             "groupAllow": self._group_allow(),
-            "groupMode": self._group_mode(),
             "privateMode": self._private_mode(),
             "privateAllow": self._private_allow(),
             "privateAdminBypass": self._admin_ids() if self._private_admin_bypass() and self._private_mode() == "allowlist" else [],
@@ -2975,7 +3080,7 @@ class CorticoBridge(Star):
         return {"desktop_tools_enabled": owner_tools, "desktop_send_targets": allow, "desktop_auth_reviewed": True}
 
     async def page_groups(self):
-        """群聊设置：范围、名单和消息范围。"""
+        """旧版群聊设置：授权范围和名单。"""
         if request is not None and _s(request.method).upper() == "POST":
             if self.config.get("instance_policy_migrated"):
                 return error_response("请在「实例接入」配置实例权限。", status_code=409)
@@ -3002,9 +3107,6 @@ class CorticoBridge(Star):
             picked = self._normalize_scope_items(picked, "group", platform)
             if scope == "allowlist" and not picked:
                 return error_response("指定群模式至少要有一个群。", status_code=400)
-            mode = _s(payload.get("mode", self._group_mode())).strip().lower()
-            if mode not in ("mention", "all"):
-                return error_response("mode 必须是 mention / all。", status_code=400)
             # 旧键只认裸群号；完整 UMO 是 platform:type:session，session 里可能
             # 还有冒号（如 123:456），不能用 rsplit 截最后一段。
             mirror = (
@@ -3019,22 +3121,17 @@ class CorticoBridge(Star):
                 {
                     "group_scope": scope,
                     "group_allow": picked,
-                    "group_mode": mode,
                     "observe_groups": mirror,
-                    "observe_all": mode == "all",
                 }
             ):
                 return error_response("保存配置失败。", status_code=500)
             return json_response(
-                {"saved": True, "scope": scope, "groups": picked, "mode": mode}
+                {"saved": True, "scope": scope, "groups": picked}
             )
         return json_response(
             {
                 "scope": self._group_scope(),
                 "groups": self._group_allow(),
-                "mode": self._group_mode(),
-                # 旧字段保留给旧版 UI / 脚本。
-                "observeAll": self._group_mode() == "all",
             }
         )
 

@@ -232,11 +232,11 @@
                 </div>
               </section>
               <section class="instance-pane" id="instance-pane-groups" hidden>
-                <div class="instance-pane-intro"><h3>群聊与频道</h3><p>选择可接入的会话和唤醒方式。</p></div>
+                <div class="instance-pane-intro"><h3>群聊与频道</h3><p>选择可接入的会话。是否唤醒由 AstrBot 决定。</p></div>
                 <div class="instance-field-grid" id="instanceGroupFields"></div>
               </section>
               <section class="instance-pane" id="instance-pane-private" hidden>
-                <div class="instance-pane-intro"><h3>私聊</h3><p>设置私聊范围，以及未放行时的处理方式。</p></div>
+                <div class="instance-pane-intro"><h3>私聊</h3><p id="instancePrivateHint"></p></div>
                 <div class="instance-field-grid" id="instancePrivateFields"></div>
               </section>
               <section class="instance-pane" id="instance-pane-desktop" hidden>
@@ -253,10 +253,14 @@
             </form>
           </div>
         </div>
-        <dialog class="sheet instance-dialog" id="instanceConfirm">
-          <h2>确认此实例的接入范围</h2>
+        <dialog class="sheet instance-dialog" id="instanceConfirm" aria-labelledby="instanceConfirmTitle" aria-describedby="instanceConfirmText">
+          <h2 id="instanceConfirmTitle">确认实例设置</h2>
           <p id="instanceConfirmText"></p>
-          <div class="token-actions"><button class="btn" id="instanceCancel" type="button">取消</button>
+          <fieldset class="instance-confirm-scopes" id="instanceConfirmScopes" hidden>
+            <legend>确认允许抢占的范围</legend>
+            <div id="instanceConfirmChoices"></div>
+          </fieldset>
+          <div class="token-actions"><button class="btn" id="instanceCancel" type="button" autofocus>取消</button>
             <button class="btn primary" id="instanceAccept" type="button">确认并保存</button></div>
         </dialog>
       </div>

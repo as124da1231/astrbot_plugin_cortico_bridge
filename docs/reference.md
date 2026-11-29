@@ -4,7 +4,7 @@
 
 ## 1. 插件配置
 
-全部在 AstrBot 的插件配置页，`_conf_schema.json` 是唯一来源。
+实例设置使用 AstrBot 侧栏的「Coo 桥控制台」，保存在 `instance_routes`。插件配置与旧版迁移字段见 `_conf_schema.json`。
 
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -12,8 +12,8 @@
 | `bridge_platforms` | list | `["default"]` | 只接管这些平台（UMO 第一段）。`webchat`/`console`/`default1` 不在列表里就不碰 |
 | `group_scope` | string | `inherit` | 有旧名单时沿用，默认接全部群。可在群聊页切换 `all` / `allowlist` |
 | `group_allow` | list | `[]` | 指定群；支持 UMO 或旧群号，保存时归一化；`allowlist` 下不能为空 |
-| `group_mode` | string | `inherit` | 默认仅点名。有旧 `observe_all` 时沿用；也可明确设置 `mention` / `all` |
-| `name_aliases` | list | `[]` | 除 @ 外算叫到自己的称呼；`mention` 下命中会唤醒并交给 Coo |
+| `instance_routes.<实例 ID>.private_trigger` | string | `debounce` | 私聊投递，确认后可选 `preempt` |
+| `instance_routes.<实例 ID>.group_trigger` | string | `debounce` | 已放行群聊与频道的投递，确认后可选 `preempt` |
 | `listen_host` | string | `127.0.0.1` | 同机用回环；跨机才改 `0.0.0.0`，未配置时也按回环启动 |
 | `listen_port` | int | `17999` | 桥监听端口 |
 | `token` | string | `""` | 回环可空；非回环必填，否则拒绝绑定 |
@@ -35,7 +35,6 @@
 | `private_allow` | list | `[]` | 私聊白名单 |
 | `private_admin_bypass` | bool | `true` | 管理员即使不在名单也能私聊 |
 | `private_deny` | string | `ignore` | 名单外私聊：`ignore` 静默；`astrbot` 交给 AstrBot |
-| `observe_all` | bool | `false` | 旧版 B 模式，自动迁移，勿改 |
 | `observe_groups` | list | `[]` | 旧版群列表，自动迁移，勿改 |
 
 ### `image_mode`
@@ -152,11 +151,9 @@ lastFrameAgo       最后一帧距今秒数（-1 表示还没有）
 uptime             插件运行秒数
 version            插件版本
 enabled            接管开关
-observeAll         group_mode 是否为 all
-groups / groupScope / groupAllow / groupMode
+groups / groupScope / groupAllow
 privateMode / privateAllow / privateAdminBypass / privateDeny
 bridgePlatforms
-aliases
 maxSends
 admins             AstrBot 管理员名单
 imageMode / peerImages
@@ -186,8 +183,9 @@ versionRefused     协议版本不匹配被拒次数
 | 路径 | 方法 | 用途 |
 |---|---|---|
 | `status` | GET | 状态与配置 |
-| `groups` | GET/POST | 群聊策略 |
-| `private` | GET/POST | 私聊策略 |
+| `instances` | GET/POST | 原生实例接入、会话授权与聊天投递方式 |
+| `groups` | GET/POST | 旧版群聊授权，迁移后在实例接口管理 |
+| `private` | GET/POST | 旧版私聊授权，迁移后在实例接口管理 |
 | `tools` | GET/POST | 工具白名单 |
 | `voice` | GET/POST | 语音配置 |
 | `voice/preview` | POST | 合成试听 |
@@ -196,6 +194,8 @@ versionRefused     协议版本不匹配被拒次数
 | `restart` | POST | 重开监听 |
 | `token` | GET/POST | 读取 / 生成 / 清除 token |
 | `reset` | POST | 清空统计与流水 |
+
+`POST instances` 接收 `{instance, version, policy, confirmed, confirmPreempt}`。新生效的抢占按会话范围确认，`confirmPreempt` 使用 `{private: true}` 或 `{group: true}`，同时开启时可一并提交两个字段。会话权限扩展继续通过 `confirmed` 确认。
 
 `token` 的 POST body：
 
@@ -255,8 +255,8 @@ World 收到这些码会记一条「桥拒绝了这次连接」，并按退避�
 | 帧 | 方向 | 字段 |
 |---|---|---|
 | `hello` | World → 插件 | `v: 3`、`capabilities.images`、`capabilities.message_segments`、`capabilities.component_media` |
-| `ready` | 插件 → World | `v: 3`、`mode`、`modeRevision`、`channel`、`self {id,name}`、`admins[]`、`tts {ready,provider}`、`conversations[] {key,umo,platform,kind,id,name,age_sec}`（最多 20 条，按最近出现排序） |
-| `msg` | 插件 → World | `channel`、`id`、`umo`、`ts`、`conv {kind,id,name}`、`sender {id,name}`、`text`、`mentioned`、`platform`、`role`、`owner`、`can`、`images[]`、`image_errors[]`、`segments[]` |
+| `ready` | 插件 → World | `v: 3`、`mode`、`modeRevision`、`channel`、`self {id,name}`、`admins[]`、`tts {ready,provider}`、`platformRoutes[]`、`conversations[] {key,umo,platform,kind,id,name,age_sec}`（最多 20 条，按最近出现排序） |
+| `msg` | 插件 → World | `channel`、`id`、`umo`、`ts`、`conv {kind,id,name}`、`sender {id,name}`、`text`、`mentioned`、`deliveryTrigger`、`platform`、`role`、`owner`、`can`、`images[]`、`image_errors[]`、`segments[]` |
 | `msg`（通知） | 插件 → World | 同上，`kind: "notice"`、`ref`，`can.screenshot=false` |
 | `msg-ack` | World → 插件 | 回复 `msg.deliveryId` 和 `accepted`。明确拒收可交还 AstrBot，收不到回执视为可能已接管 |
 | `tick` | 插件 → World | `ts`（epoch 秒） |
@@ -267,6 +267,8 @@ World 收到这些码会记一条「桥拒绝了这次连接」，并按退避�
 | `tool-ack` | 插件 → World | `rid`、`ok`、`result`（成功）或 `error` / `note`（失败）。读取组件时可附 `images[]` |
 
 `send` 只认 `umo`；`conv` 是投影，可省略。通知不单独发 `notice` 帧，统一走 `msg` + `kind: "notice"`。
+
+普通聊天的 `deliveryTrigger` 是实例按原生会话类型选定的投递方式，为 `debounce` 或 `preempt`。`mentioned` 只标注直接 @ 机器人。通知帧不携带投递方式，由 World 按背景事件处理。`platformRoutes` 的 `privateTrigger` 和 `groupTrigger` 分别在对应范围开放时上报。
 
 `message_segments` 启用有序组件树。组件 `{type, fields, children?}` 的 `fields.attachment` 是同一帧图片数组的零基索引，查看组件的 `path` 则是从 1 开始的组件编号。仅声明 `component_media` 的客户端会收到工具回执图片，原有 `result` 文字字段仍保留。
 

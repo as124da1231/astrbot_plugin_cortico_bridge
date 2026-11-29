@@ -25,10 +25,10 @@ from astrbot.api import logger
 
 try:  # AstrBot 以包方式加载插件；单元测试把插件目录直接放进 sys.path
     from . import errors as codes
-    from .message_segments import ComponentReceipt
+    from .message_segments import MAX_COMPONENT_FILE_BYTES, MAX_COMPONENT_FILES, ComponentReceipt, attachment_name
 except ImportError:  # pragma: no cover - 单文件加载（测试/脚本）
     import errors as codes
-    from message_segments import ComponentReceipt
+    from message_segments import MAX_COMPONENT_FILE_BYTES, MAX_COMPONENT_FILES, ComponentReceipt, attachment_name
 
 try:
     from websockets.asyncio.server import serve as ws_serve
@@ -152,6 +152,24 @@ MAX_IMAGE_TOTAL_B64 = 10 * 1024 * 1024
 
 # 工具回执的长度上限：再长就截断，别把上下文撑爆。
 MAX_TOOL_RESULT = 4000
+
+def component_files(files: list[dict[str, str]]) -> list[dict[str, str]]:
+    safe = []
+    remaining = MAX_COMPONENT_FILE_BYTES
+    for file in files[:MAX_COMPONENT_FILES]:
+        name = attachment_name(file.get("name"))
+        mime = _s(file.get("mime"))
+        encoded = _s(file.get("base64"))
+        if (not name or not re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime) or len(mime) > 100
+                or not encoded or len(encoded) % 4 or len(encoded) > 4 * ((remaining + 2) // 3)):
+            continue
+        size = len(encoded) * 3 // 4 - (len(encoded) - len(encoded.rstrip("=")))
+        if size <= 0 or size > remaining:
+            continue
+        safe.append({"name": name, "mime": mime, "base64": encoded})
+        remaining -= size
+    return safe
+
 
 # 握手超时：连上后必须在这么久内发出合法的 hello，否则断开。
 HELLO_TIMEOUT = 10.0
@@ -1160,6 +1178,10 @@ class BridgeServer:
                     payload["images"] = text.images
                 if text.audio is not None and self.capabilities.get("component_audio") is True:
                     payload["audio"] = text.audio
+                if text.files and self.capabilities.get("component_files") is True:
+                    files = component_files(text.files)
+                    if files:
+                        payload["files"] = files
             else:
                 payload["result"] = text[:MAX_TOOL_RESULT]
         else:
@@ -1168,7 +1190,7 @@ class BridgeServer:
             detail = note or text.strip()
             if detail:
                 payload["note"] = detail[:MAX_TOOL_RESULT]
-        if "audio" not in payload:
+        if not any(kind in payload for kind in ("audio", "images", "files")):
             self._remember_ack(rid, payload, epoch)
         await self._send_to(websocket, payload)
 

@@ -64,25 +64,6 @@
     "hint": "仅在 group_scope=allowlist 时生效；指定群模式下不能为空。一项一个 UMO 或旧群号；多平台请提交完整 UMO（platform:GroupMessage:群号）。",
     "invisible": true
   },
-  "group_mode": {
-    "description": "群消息范围：仅被叫 / 全部消息",
-    "type": "string",
-    "options": [
-      "inherit",
-      "mention",
-      "all"
-    ],
-    "default": "inherit",
-    "hint": "inherit=沿用旧 observe_all，未设置时仅处理点名；mention=仅被叫时交给 Cortico；all=处理群里的全部消息。",
-    "invisible": true
-  },
-  "name_aliases": {
-    "description": "算作叫到自己的称呼",
-    "type": "list",
-    "default": [],
-    "hint": "除 @ 之外，正文里出现这些词也算点名，例如 Coo、库。群消息范围=mention 时命中称呼会唤醒并交给 Coo；只写不容易误伤的称呼。",
-    "invisible": true
-  },
   "listen_port": {
     "description": "桥的监听端口",
     "type": "int",
@@ -265,12 +246,6 @@
     ],
     "default": "ignore",
     "hint": "ignore=静默忽略；astrbot=不推给 Cortico，交回 AstrBot 自己的模型。",
-    "invisible": true
-  },
-  "observe_all": {
-    "description": "旧版 B 模式（自动迁移，勿改）",
-    "type": "bool",
-    "default": false,
     "invisible": true
   },
   "observe_groups": {

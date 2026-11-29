@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 import json
-from urllib.parse import urlsplit
+import mimetypes
+from pathlib import Path
+import re
+from urllib.parse import parse_qsl, urlsplit
+from urllib.request import url2pathname
 
 
 LABELS = {
@@ -19,20 +24,37 @@ LABELS = {
 MAX_DEPTH = 5
 MAX_SEGMENTS = 120
 MAX_FORWARD_NODES = 100
+MAX_COMPONENT_FILES = 2
+MAX_COMPONENT_FILE_BYTES = 6 * 1024 * 1024
 READ_COMPONENT_TOOL = "cortico_read_message_component"
+_FILE_ID = re.compile(r"[a-zA-Z0-9_+=./-]{1,512}")
+_LINK_CREDENTIALS = {
+    "auth", "authorization", "access_token", "api_key", "apikey", "ex", "hm", "key",
+    "password", "rkey", "sig", "signature", "skey", "token", "x-cos-security-token",
+}
 
 @dataclass(slots=True)
 class ComponentReceipt:
     text: str
     images: list[dict] = field(default_factory=list)
     audio: dict[str, str] | None = None
+    files: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class AttachmentSource:
+    component: object | None = None
+    resource_id: str = ""
+    bus_id: int | None = None
+    hosted_url: str = ""
 
 
 @dataclass(slots=True)
 class ComponentPage:
     segments: list[dict]
     total: int
-    media: dict[int, str]
+    media: dict[int, str | AttachmentSource]
+    origins: dict[int, str] = field(default_factory=dict)
 
 
 # Wire keys map to the field names used by typed components and raw OneBot segments.
@@ -40,9 +62,9 @@ _FIELDS = {
     "plain": {"text": ("text",)},
     "face": {"id": ("id",), "name": ("name",)},
     "at": {"id": ("qq", "id"), "name": ("name",)},
-    "file": {"name": ("name", "file_name", "file"), "size": ("size", "file_size")},
+    "file": {"name": ("name", "file_name"), "size": ("size", "file_size")},
     "record": {"text": ("text",), "duration": ("duration",)},
-    "video": {"duration": ("duration",), "size": ("size", "file_size")},
+    "video": {"name": ("name", "file_name"), "duration": ("duration",), "size": ("size", "file_size")},
     "image": {"summary": ("summary",), "width": ("width",), "height": ("height",)},
     "reply": {
         "id": ("id", "message_id"), "name": ("sender_nickname",),
@@ -83,11 +105,46 @@ def _first(obj, *names, limit=320):
 def _safe_link(value):
     try:
         url = urlsplit(value)
-        if url.scheme in ("https", "http") and url.hostname and not url.username and not url.password:
-            return value
+        if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password:
+            return ""
+        if (attachment_url(value, "qq") or attachment_url(value, "discord")
+                or url.hostname == "api.telegram.org" and url.path.startswith("/file/bot")):
+            return ""
+        pairs = parse_qsl(url.query, keep_blank_values=True, max_num_fields=32)
+        if any(key.lower() in _LINK_CREDENTIALS or key.lower().startswith(("x-amz-", "x-goog-"))
+               for key, _ in pairs):
+            return url._replace(query="", fragment="").geturl()
+        return value
     except ValueError:
-        pass
-    return ""
+        return ""
+
+
+def attachment_name(value):
+    if not isinstance(value, str) or "://" in value or value.lower().startswith(("base64:", "data:")):
+        return ""
+    name = "".join(char for char in value.replace("\\", "/").rsplit("/", 1)[-1]
+                   if char.isprintable() and char not in '<>:"|?*').strip(" .")
+    return name[:160]
+
+
+def _attachment_source(kind, item, data, onebot_files, hosted):
+    if not isinstance(item, dict):
+        # Only host-defined typed media expose these native resolution methods.
+        try:
+            from astrbot.api import message_components
+        except ImportError:
+            return None
+        cls = getattr(message_components, {"file": "File", "video": "Video"}.get(kind, ""), None)
+        if cls is not None and isinstance(item, cls):
+            return AttachmentSource(component=item)
+    if onebot_files and kind == "file" and isinstance(item, dict):
+        resource = _read(data, "file_id")
+        if isinstance(resource, str) and _FILE_ID.fullmatch(resource) and ".." not in resource.split("/"):
+            bus_id = _read(data, "busid")
+            return AttachmentSource(resource_id=resource, bus_id=bus_id if type(bus_id) is int else None)
+    if onebot_files and hosted and isinstance(item, dict) and (url := attachment_url(_read(data, "url"), "qq")):
+        return AttachmentSource(hosted_url=url)
+    return None
 
 
 def _card_fields(raw):
@@ -140,7 +197,7 @@ def _nodes(value):
 
 def normalize_segments(
     chain, media_text=None, *, limit=MAX_SEGMENTS, quoted_images=None,
-    quoted_records=None, deferred_media=None,
+    quoted_records=None, deferred_media=None, onebot_files=False, origins=None, hosted_nodes=False,
 ):
     remaining = limit
     direct_images = sum(type(item).__name__ == "Image" for item in chain) if quoted_images is not None else 0
@@ -170,10 +227,10 @@ def normalize_segments(
                 value = _first(data, *keys, limit=1600 if key == "text" else 320)
                 if key == "url":
                     value = _safe_link(value)
-                if kind == "file" and key == "name" and ("://" in value or value.startswith("base64:")):
-                    value = ""
-                if kind == "file" and key == "name":
-                    value = value.replace("\\", "/").rsplit("/", 1)[-1]
+                if kind in ("file", "video") and key == "name":
+                    if not value and isinstance(item, dict) and kind == "file":
+                        value = _first(data, "file")
+                    value = attachment_name(value)
                 if value:
                     fields[key] = value
             if original != kind:
@@ -206,6 +263,11 @@ def normalize_segments(
                 nested = [{"type": "text", "data": {"text": nested}}]
             children = visit(nested, depth + 1, kind == "reply") if isinstance(nested, (list, tuple)) else []
             segment = {"type": kind, "fields": fields}
+            if origins is not None and (reference := fields.get("id")) and (
+                kind == "reply" and not isinstance(item, dict) and children
+                or kind == "node" and hosted_nodes and depth == 0
+            ):
+                origins[id(segment)] = reference
             if inside_reply and kind == "record" and quoted_records is not None and type(item).__name__ == "Record":
                 quoted_records.append((fields, item))
             if deferred_media is not None and (kind == "record" or kind == "image" and fields["media_state"] != "described"):
@@ -216,6 +278,11 @@ def normalize_segments(
                     deferred_media[id(segment)] = url
                     if fields["media_state"] != "described":
                         fields["media_state"] = "deferred"
+            if deferred_media is not None and kind in ("file", "video"):
+                source = _attachment_source(kind, item, data, onebot_files, hosted_nodes)
+                if source is not None:
+                    deferred_media[id(segment)] = source
+                    fields["media_state"] = "deferred"
             if children:
                 segment["children"] = children
             if isinstance(nested, (list, tuple)) and len(children) < len(nested):
@@ -227,16 +294,18 @@ def normalize_segments(
 
 
 def event_segments(
-    event, raw, media_text=None, quoted_images=None, quoted_records=None, deferred_media=None,
+    event, raw, media_text=None, quoted_images=None, quoted_records=None, deferred_media=None, *,
+    onebot_files=False, origins=None,
 ):
     chain = event.get_messages() or []
     typed = normalize_segments(
-        chain, media_text, quoted_images=quoted_images, quoted_records=quoted_records, deferred_media=deferred_media,
+        chain, media_text, quoted_images=quoted_images, quoted_records=quoted_records,
+        deferred_media=deferred_media, origins=origins,
     )
     original = _read(raw, "message")
     if not isinstance(original, list) or not original:
         return typed
-    ordered = normalize_segments(original, deferred_media=deferred_media)
+    ordered = normalize_segments(original, deferred_media=deferred_media, onebot_files=onebot_files)
     # The adapter enriches quotes and mentions, but can drop failed files or merge
     # adjacent text. Raw order plus ID-based enrichment preserves both histories.
     enhanced = {
@@ -252,6 +321,8 @@ def event_segments(
                 part["children"] = match["children"]
             if match.get("truncated"):
                 part["truncated"] = True
+            if origins is not None and id(match) in origins:
+                origins[id(part)] = origins[id(match)]
     for kind, keys in (("image", ("slot", "text")), ("record", ("text",))):
         targets = [part for part in ordered if part["type"] == kind]
         sources = [part for part in typed if part["type"] == kind]
@@ -270,6 +341,29 @@ def event_segments(
         elif kind == "image":
             for target in targets:
                 target["fields"].pop("slot", None)
+    for kind in ("file", "video"):
+        targets = [part for part in ordered if part["type"] == kind]
+        sources = [part for part in typed if part["type"] == kind]
+        for target, source in zip(targets, sources, strict=True) if len(targets) == len(sources) else ():
+            name = target["fields"].get("name")
+            source_name = source["fields"].get("name")
+            if name and source_name and name != source_name:
+                continue
+            if source_name:
+                target["fields"].setdefault("name", source_name)
+            if deferred_media is not None and id(source) in deferred_media:
+                deferred_media[id(target)] = deferred_media[id(source)]
+                target["fields"]["media_state"] = "deferred"
+    live = set()
+    nodes = ordered.copy()
+    while nodes:
+        node = nodes.pop()
+        live.add(id(node))
+        nodes.extend(node.get("children", ()))
+    for index in (deferred_media, origins):
+        if index is not None:
+            for key in index.keys() - live:
+                del index[key]
     return ordered
 
 
@@ -326,27 +420,161 @@ def qq_media_url(value):
     return ""
 
 
+def attachment_url(value, channel):
+    if not isinstance(value, str) or len(value) > 4096:
+        return ""
+    try:
+        url = urlsplit(value)
+        if url.scheme != "https" or url.username or url.password or url.port not in (None, 443):
+            return ""
+    except ValueError:
+        return ""
+    host = url.hostname
+    if channel == "qq":
+        if qq_media_url(value) or host == "grouptalk.c2c.qq.com":
+            return value
+        if host and re.fullmatch(r"gftn(?:-https)?[a-z0-9-]*\.qq\.com", host):
+            return value
+    if (channel == "discord" and host in ("cdn.discordapp.com", "media.discordapp.net")
+            and url.path.startswith(("/attachments/", "/ephemeral-attachments/"))):
+        return value
+    if channel == "telegram" and host == "api.telegram.org" and url.path.startswith("/file/bot"):
+        return value
+    return ""
+
+
 async def download_qq_media(url, max_bytes):
+    if not qq_media_url(url):
+        raise ValueError("Unsupported media URL")
+    return await _download_media(url, max_bytes)
+
+
+async def _download_media(url, max_bytes):
     """Read a bounded CDN response without forwarding credentials or redirects."""
     import aiohttp
 
-    if not qq_media_url(url):
-        raise ValueError("Unsupported media URL")
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=8), auto_decompress=False,
         headers={"Accept-Encoding": "identity"},
     ) as session:
         async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200 or (response.content_length or 0) > max_bytes:
-                raise ValueError("QQ media is unavailable or too large")
+            if (response.status != 200 or (response.content_length or 0) > max_bytes
+                    or response.headers.get("Content-Encoding", "").lower() not in ("", "identity")):
+                raise ValueError("Media is unavailable or too large")
             data = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
                 if len(data) + len(chunk) > max_bytes:
-                    raise ValueError("QQ media is too large")
+                    raise ValueError("Media is too large")
                 data.extend(chunk)
             if not data:
-                raise ValueError("QQ media is empty")
+                raise ValueError("Media is empty")
             return bytes(data)
+
+
+def _local_attachment(value, max_bytes):
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return None
+    if value.startswith("file://"):
+        uri = urlsplit(value)
+        if uri.netloc or uri.query or uri.fragment:
+            return None
+        value = url2pathname(uri.path)
+    if "://" in value or not Path(value).is_absolute() or Path(value).drive.startswith("\\\\"):
+        return None
+    from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+    resolved = Path(value).resolve()
+    archive = Path(get_astrbot_temp_path()).resolve()
+    if not resolved.is_relative_to(archive) or not resolved.is_file():
+        return None
+    if resolved.stat().st_size > max_bytes:
+        raise ValueError("Media is too large")
+    with resolved.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if not data or len(data) > max_bytes:
+        raise ValueError("Media is empty or too large")
+    return data
+
+
+async def _onebot_resource_url(attachment, source, kind, conv_id):
+    if not hasattr(source, "bot"):
+        return ""
+    routing = {"self_id": int(self_id)} if (self_id := str(source.get_self_id())).isdigit() else {}
+    if kind == "group" and conv_id.isdigit():
+        action = "get_group_file_url"
+        routing["group_id"] = int(conv_id)
+        if attachment.bus_id is not None:
+            routing["busid"] = attachment.bus_id
+    elif kind == "private" and (sender := str(source.get_sender_id())).isdigit():
+        action = "get_private_file_url"
+        routing["user_id"] = int(sender)
+    else:
+        return ""
+    result = await asyncio.wait_for(
+        source.bot.call_action(action, file_id=attachment.resource_id, **routing), timeout=4,
+    )
+    if not isinstance(result, dict) or result.get("status") == "failed":
+        return ""
+    result = result.get("data", result)
+    return attachment_url(_read(result, "url"), "qq")
+
+
+async def attachment_bytes(attachment, source, channel, kind, conv_id, max_bytes):
+    component = attachment.component
+    if component is None:
+        url = ""
+        if channel == "qq":
+            url = (attachment_url(attachment.hosted_url, channel) or
+                   await _onebot_resource_url(attachment, source, kind, conv_id))
+        if not url:
+            raise ValueError("Adapter did not supply an attachment URL")
+        return await _download_media(url, max_bytes)
+
+    if callable(getattr(component, "get_file", None)):
+        # Obtain the native reference without letting the helper read unbounded bytes.
+        value = await asyncio.wait_for(component.get_file(allow_return_url=True), timeout=4)
+        candidates = (getattr(component, "file_", None), value)
+    else:
+        # Video's path converter downloads remote content before enforcing our cap.
+        candidates = (getattr(component, "path", None), getattr(component, "url", None),
+                      getattr(component, "file", None))
+    for value in candidates:
+        if not isinstance(value, str) or not value:
+            continue
+        if value.startswith("base64://"):
+            encoded = value[9:]
+            if len(encoded) > 4 * ((max_bytes + 2) // 3):
+                raise ValueError("Media is too large")
+            data = base64.b64decode(encoded, validate=True)
+            if not data or len(data) > max_bytes:
+                raise ValueError("Media is empty or too large")
+            return data
+        if url := attachment_url(value, channel):
+            return await _download_media(url, max_bytes)
+        if data := await asyncio.to_thread(_local_attachment, value, max_bytes):
+            return data
+    raise ValueError("Adapter attachment does not have an authorized source")
+
+
+def attachment_payload(kind, name, data):
+    mime = ""
+    if kind == "video":
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            mime = "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
+        elif data.startswith(b"\x1a\x45\xdf\xa3"):
+            mime = "video/webm" if b"webm" in data[:4096] else "video/x-matroska"
+        elif data.startswith(b"RIFF") and data[8:12] == b"AVI ":
+            mime = "video/x-msvideo"
+    name = attachment_name(name)
+    suffix = Path(name).suffix.lower()
+    mime = mime or {".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv",
+                    ".json": "application/json"}.get(suffix, "")
+    mime = mime or (mimetypes.guess_type(name, strict=False)[0] if name else None) or "application/octet-stream"
+    if not name:
+        name = "视频" if kind == "video" else "文件"
+        name += {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+                 "video/x-matroska": ".mkv", "video/x-msvideo": ".avi"}.get(mime, ".bin")
+    return {"name": name, "mime": mime, "base64": base64.b64encode(data).decode("ascii")}
 
 
 def audio_suffix(data):
@@ -379,9 +607,11 @@ async def fetch_forward(bot, reference, bot_id):
     if not isinstance(response, list):
         raise ValueError("adapter returned no forward messages")
     # Normalize one node at a time so long first messages cannot eat later entries.
-    media = {}
-    segments = [normalize_segments([node], limit=32, deferred_media=media)[0] for node in _nodes(response)]
-    return ComponentPage(segments, len(response), media)
+    media, origins = {}, {}
+    segments = [normalize_segments([node], limit=32, deferred_media=media, onebot_files=True,
+                                   origins=origins, hosted_nodes=True)[0]
+                for node in _nodes(response)]
+    return ComponentPage(segments, len(response), media, origins)
 
 
 def render_detail(segment, path=()):
@@ -400,7 +630,7 @@ def render_detail(segment, path=()):
     if state == "deferred":
         head += "（打开此组件可读取媒体）"
     elif state == "metadata":
-        head += "（可查看资料）"
+        head += "（仅有组件资料）"
     elif state == "disabled":
         head += "（媒体处理已关闭）"
     elif state == "unavailable" and not fields.get("text"):

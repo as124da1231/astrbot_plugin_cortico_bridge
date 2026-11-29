@@ -358,12 +358,10 @@ class FakeRequest:
 DEFAULTS = {
     "enabled": True,
     "group_scope": "all",
-    "group_mode": "mention",
     "group_allow": [],
     "bridge_platforms": ["default"],
     "private_mode": "all",
     "private_deny": "ignore",
-    "name_aliases": ["Coo", "库"],
     "image_mode": "auto",
     "tts_enabled": False,
     "token": "secret",
@@ -442,9 +440,9 @@ def fake_responses():
 class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_command_filters_are_excluded_before_binding_and_delivery(self):
         for command_type in (CommandFilter, CommandGroupFilter, RegexFilter):
-            for private, mode in ((False, "mention"), (False, "all"), (True, "all")):
-                with self.subTest(command=command_type.__name__, private=private, mode=mode):
-                    bridge = make_bridge({"group_mode": mode})
+            for private in (False, True):
+                with self.subTest(command=command_type.__name__, private=private):
+                    bridge = make_bridge()
                     event = FakeEvent("custom alias private-argument", messages=[At("999")], private=private)
                     event.set_extra("activated_handlers", [types.SimpleNamespace(event_filters=[command_type()])])
                     with mock.patch.object(bridge, "_bind_instance_owner") as bind, mock.patch.object(main_mod, "logger") as log:
@@ -459,7 +457,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(bridge._recent)
 
     async def test_structured_slash_interaction_is_excluded_without_handler_metadata(self):
-        bridge = make_bridge({"group_mode": "all"})
+        bridge = make_bridge()
         event = FakeEvent("reset", messages=[At("999")])
         event.is_slash_command = lambda: True
         await bridge.observe_all_messages(event)
@@ -467,32 +465,44 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_cortico_llm_owned"))
         self.assertEqual(bridge.server.pushed, [])
 
-    async def test_unmatched_explicit_prefix_uses_the_current_umo_profile(self):
+    async def test_native_wake_prefixes_are_admitted_and_configured_slash_is_reserved(self):
         class PrefixedContext(FakeContext):
             def get_config(self, *, umo=None):
                 config = super().get_config(umo=umo)
                 if umo == "default:GroupMessage:1":
-                    config["wake_prefix"] = ["!", "::"]
+                    config["wake_prefix"] = ["Coo", "!", "::"]
+                if umo == "default:GroupMessage:2":
+                    config["wake_prefix"] = ["/", "Coo"]
                 return config
 
-        bridge = make_bridge({"group_mode": "all"}, context=PrefixedContext())
-        for index, (group, raw) in enumerate((("1", "!typo arg"), ("1", " ::typo arg"), ("2", "/typo arg"))):
+        bridge = make_bridge(context=PrefixedContext())
+        allowed = (("1", "Coo wake a chat"), ("1", "!wake a chat"), ("1", " ::wake a chat"), ("1", "/some/path"))
+        for index, (group, raw) in enumerate(allowed):
             with self.subTest(group=group, raw=raw):
-                event = FakeEvent("typo arg", [Plain(raw)], group_id=group, message_id=str(index))
+                event = FakeEvent("wake a chat", [Plain(raw)], group_id=group, message_id=str(index))
+                event.is_at_or_wake_command = True
                 await bridge.observe_all_messages(event)
+                self.assertTrue(event.get_extra("_cortico_llm_owned"))
                 await bridge.on_llm_request(event, None)
-                self.assertFalse(event.get_extra("_cortico_llm_owned"))
-        self.assertEqual(bridge.server.pushed, [])
+                self.assertTrue(event.is_at_or_wake_command)
+        self.assertEqual(len(bridge.server.pushed), len(allowed))
 
-        ordinary = FakeEvent("/some/path", [Plain("/some/path")], group_id="1", message_id="4")
-        await bridge.observe_all_messages(ordinary)
-        await bridge.on_llm_request(ordinary, None)
-        self.assertEqual([frame["text"] for frame in bridge.server.pushed], ["/some/path"])
+        unknown_slash = FakeEvent("typo arg", [Plain("/typo arg")], group_id="2", message_id="5")
+        await bridge.observe_all_messages(unknown_slash)
+        await bridge.on_llm_request(unknown_slash, None)
+        self.assertFalse(unknown_slash.get_extra("_cortico_llm_owned"))
+        self.assertEqual(len(bridge.server.pushed), len(allowed))
+
+        path_with_wake = FakeEvent("/some/path", [Plain("Coo /some/path")], group_id="2", message_id="6")
+        await bridge.observe_all_messages(path_with_wake)
+        await bridge.on_llm_request(path_with_wake, None)
+        self.assertTrue(path_with_wake.get_extra("_cortico_llm_owned"))
+        self.assertEqual(bridge.server.pushed[-1]["id"], "6")
 
     async def test_chat_with_unrelated_listener_uses_a_single_admission_decision(self):
-        for private, mode in ((False, "mention"), (False, "all"), (True, "all")):
-            with self.subTest(private=private, mode=mode):
-                bridge = make_bridge({"group_mode": mode})
+        for private in (False, True):
+            with self.subTest(private=private):
+                bridge = make_bridge()
                 event = FakeEvent("help me read this", [At("999"), Plain("help me read this")], private=private)
                 event.set_extra("activated_handlers", [types.SimpleNamespace(event_filters=[object()])])
                 with mock.patch.object(bridge, "_astrbot_owns_command", wraps=bridge._astrbot_owns_command) as admission:
@@ -525,7 +535,8 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         await bridge.observe_all_messages(muted)
         await bridge.on_llm_request(muted, None)
         await bridge.observe_all_messages(other)
-        self.assertFalse(muted.get_extra("_cortico_llm_owned"))
+        await bridge.on_llm_request(other, None)
+        self.assertTrue(muted.get_extra("_cortico_llm_owned"))
         self.assertEqual([frame["umo"] for frame in bridge.server.pushed], [other.unified_msg_origin])
 
         muted.session_llm_enabled = True
@@ -536,7 +547,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_llm_hook_rechecks_mute_between_the_two_hooks(self):
         for private in (False, True):
             with self.subTest(private=private):
-                bridge = make_bridge({"group_mode": "all"})
+                bridge = make_bridge()
                 event = FakeEvent("hello", [Plain("hello")], private=private, message_id="201")
                 await bridge.observe_all_messages(event)
                 self.assertTrue(event.get_extra("_cortico_llm_owned"))
@@ -565,6 +576,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
                 with mock.patch.object(bridge, "_image_payloads", side_effect=mute_during_media):
                     await bridge.observe_all_messages(event)
+                    await bridge.on_llm_request(event, None)
                 self.assertEqual(bridge.server.pushed, [])
                 self.assertFalse(bridge._turns)
                 self.assertFalse(bridge._message_segments)
@@ -581,6 +593,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         bridge = make_bridge()
         earlier = FakeEvent("Coo earlier", [At("999")], message_id="401")
         await bridge.observe_all_messages(earlier)
+        await bridge.on_llm_request(earlier, None)
         later = FakeEvent("Coo later", [At("999")], message_id="402")
         later.session_llm_enabled = False
         await bridge.observe_all_messages(later)
@@ -592,7 +605,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         context = FakeContext()
         profile = {"enable": True}
         context.get_config = lambda *, umo=None: {"provider_settings": profile, "wake_prefix": ["/"]}
-        bridge = make_bridge({"group_mode": "all"}, context=context)
+        bridge = make_bridge(context=context)
         event = FakeEvent("hello", [Plain("hello")], message_id="450")
         await bridge.observe_all_messages(event)
 
@@ -613,6 +626,7 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         bridge = make_bridge(context=context)
         earlier = FakeEvent("Coo earlier", [At("999")], message_id="501")
         await bridge.observe_all_messages(earlier)
+        await bridge.on_llm_request(earlier, None)
 
         cmd = FakeEvent("llm", [Plain("/llm")], message_id="502")
         cmd._has_send_oper = True
@@ -632,26 +646,30 @@ class CommandAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([frame["id"] for frame in bridge.server.pushed], ["501", "503"])
 
 
-class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_mention_at_self_pushes_once_and_llm_does_not_repeat(self):
+class NativeWakePolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_at_metadata_and_native_llm_hook_push_once(self):
         bridge = make_bridge()
         event = FakeEvent(
             "你好", messages=[At("999"), Plain("你好")], sender_id="100"
         )
         await bridge.observe_all_messages(event)
 
+        self.assertEqual(bridge.server.pushed, [])
+        self.assertFalse(event.is_at_or_wake_command)
+        self.assertTrue(event.get_extra("_cortico_llm_owned"))
+        self.assertFalse(event.is_stopped())
+        event.is_at_or_wake_command = True
+        await bridge.on_llm_request(event, None)
         self.assertEqual(len(bridge.server.pushed), 1)
         self.assertTrue(event.is_at_or_wake_command)
-        self.assertEqual(event.get_extra("_cortico_llm_owned"), "group")
         self.assertTrue(event.get_extra("_cortico_pushed"))
         self.assertTrue(event.is_stopped())
         self.assertTrue(bridge.server.pushed[0]["mentioned"])
 
-        # 直接推送成功后，LLM 层不再推第二次。
         await bridge.on_llm_request(event, None)
         self.assertEqual(len(bridge.server.pushed), 1)
 
-    async def test_mention_respects_effective_llm_config_for_each_group(self):
+    async def test_native_llm_hook_respects_effective_config_for_each_group(self):
         class GroupConfigContext(FakeContext):
             def __init__(self):
                 super().__init__()
@@ -670,11 +688,12 @@ class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
         await bridge.observe_all_messages(muted)
         await bridge.on_llm_request(muted, None)
         self.assertEqual(bridge.server.pushed, [])
-        self.assertFalse(muted.get_extra("_cortico_llm_owned"))
+        self.assertTrue(muted.get_extra("_cortico_llm_owned"))
         self.assertFalse(muted.is_stopped())
 
         other = FakeEvent("你好", messages=[At("999"), Plain("你好")], group_id="2", message_id="1002")
         await bridge.observe_all_messages(other)
+        await bridge.on_llm_request(other, None)
         self.assertEqual(len(bridge.server.pushed), 1)
 
         context.group_config["enable"] = True
@@ -683,19 +702,19 @@ class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
         await bridge.on_llm_request(resumed, None)
         self.assertEqual(len(bridge.server.pushed), 2)
 
-    async def test_mention_alias_wakes(self):
-        bridge = make_bridge()
-        event = FakeEvent("库，在吗", messages=[Plain("库，在吗")])
-        await bridge.observe_all_messages(event)
-        self.assertEqual(len(bridge.server.pushed), 1)
-        self.assertEqual(event.get_extra("_cortico_llm_owned"), "group")
-
-    async def test_mention_unrelated_text_is_not_owned(self):
-        bridge = make_bridge()
-        event = FakeEvent("今天天气不错", messages=[Plain("今天天气不错")])
-        await bridge.observe_all_messages(event)
-        self.assertEqual(bridge.server.pushed, [])
-        self.assertFalse(event.get_extra("_cortico_llm_owned"))
+    async def test_retired_wake_settings_never_trigger_ordinary_chat(self):
+        bridge = make_bridge({"group_mode": "all", "observe_all": True, "name_aliases": ["库"]})
+        for i, message in enumerate(([Plain("库，在吗")], [Reply("999"), Plain("我看到回复了")], [At("all")])):
+            with self.subTest(message=message):
+                event = FakeEvent("库，在吗", messages=message, message_id=str(i + 10))
+                await bridge.observe_all_messages(event)
+                self.assertEqual(len(bridge.server.pushed), i)
+                self.assertFalse(event.is_at_or_wake_command)
+                self.assertFalse(event.is_stopped())
+                self.assertTrue(event.get_extra("_cortico_llm_owned"))
+                event.is_at_or_wake_command = True
+                await bridge.on_llm_request(event, None)
+                self.assertFalse(bridge.server.pushed[-1]["mentioned"])
 
     async def test_mention_group_not_allowed_does_not_wake(self):
         bridge = make_bridge({"group_scope": "allowlist", "group_allow": ["other"]})
@@ -705,23 +724,17 @@ class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_cortico_llm_owned"))
         self.assertFalse(event.is_at_or_wake_command)
 
-    async def test_at_all_is_not_wake_and_mentioned_false(self):
+    async def test_plugin_wake_without_a_direct_at_uses_native_llm_path(self):
         bridge = make_bridge()
-        event = FakeEvent("大家好", messages=[At("all")])
-        await bridge.observe_all_messages(event)
-        self.assertEqual(bridge.server.pushed, [])
-        self.assertFalse(event.get_extra("_cortico_llm_owned"))
-        self.assertFalse(bridge._is_called(event, "大家好"))
-
-    async def test_all_mode_stays_on_llm_path(self):
-        bridge = make_bridge({"group_mode": "all"})
         event = FakeEvent("随便聊聊", messages=[Plain("随便聊聊")])
+        event.is_at_or_wake_command = True
         await bridge.observe_all_messages(event)
         self.assertEqual(bridge.server.pushed, [])
-        self.assertEqual(event.get_extra("_cortico_llm_owned"), "group")
+        self.assertTrue(event.get_extra("_cortico_llm_owned"))
 
         await bridge.on_llm_request(event, None)
         self.assertEqual(len(bridge.server.pushed), 1)
+        self.assertFalse(bridge.server.pushed[0]["mentioned"])
 
     async def test_disconnected_bridge_does_not_set_owned(self):
         bridge = make_bridge(connected=False)
@@ -741,6 +754,7 @@ class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
         bridge = make_bridge(push_ok=False)
         event = FakeEvent("Coo 你好", messages=[Plain("Coo 你好")])
         await bridge.observe_all_messages(event)
+        await bridge.on_llm_request(event, None)
         self.assertEqual(len(bridge.server.pushed), 1)
         self.assertFalse(event.get_extra("_cortico_pushed"))
         self.assertFalse(event.is_stopped())
@@ -759,10 +773,12 @@ class MentionPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         bridge._recent = ExplodingRecent(maxlen=40)
         event = FakeEvent("Coo 你好", messages=[Plain("Coo 你好")])
+        await bridge.observe_all_messages(event)
         with self.assertRaises(RuntimeError):
-            await bridge.observe_all_messages(event)
+            await bridge.on_llm_request(event, None)
         self.assertEqual(len(bridge.server.pushed), 1)
         self.assertTrue(event.get_extra("_cortico_pushed"))
+        self.assertTrue(event.is_stopped())
 
         # 置位发生在 UI 记录之前，所以 LLM 层不会补推。
         await bridge.on_llm_request(event, None)
@@ -1294,7 +1310,9 @@ class ConfigCompatibilityTests(unittest.TestCase):
         bridge = make_bridge({**defaults, "observe_groups": ["123456"], "observe_all": True})
         self.assertEqual(bridge._group_scope(), "allowlist")
         self.assertEqual(bridge._group_allow(), ["123456"])
-        self.assertEqual(bridge._group_mode(), "all")
+        self.assertNotIn("observe_all", schema)
+        self.assertNotIn("group_mode", schema)
+        self.assertNotIn("name_aliases", schema)
 
     def test_already_injected_scope_does_not_widen_legacy_allowlist(self):
         bridge = make_bridge({"group_scope": "all", "group_allow": [], "observe_groups": ["123456"]})
@@ -1498,7 +1516,8 @@ class DiscordRouteTests(unittest.IsolatedAsyncioTestCase):
             "owner_tool_qq": "111", "owner_platform": "default",
         }, context=context)
         self.assertEqual(bridge._platform_routes(), [
-            {"id": "default", "channel": "qq", "adapterType": "aiocqhttp", "name": "default", "enabled": True, "ownerBound": False},
+            {"id": "default", "channel": "qq", "adapterType": "aiocqhttp", "name": "default", "enabled": True,
+             "ownerBound": False, "groupTrigger": "debounce", "privateTrigger": "debounce"},
             {"id": "qq-disabled", "channel": "qq", "adapterType": "aiocqhttp", "name": "qq-disabled", "enabled": False, "ownerBound": False},
             {"id": "web", "channel": "webchat", "adapterType": "webchat", "name": "web", "enabled": False, "ownerBound": False},
             {"id": "discord", "channel": "discord", "adapterType": "discord", "name": "discord", "enabled": False, "ownerBound": False},
@@ -1550,7 +1569,6 @@ class DiscordRouteTests(unittest.IsolatedAsyncioTestCase):
             "platform": [{"id": "my-discord", "type": "discord", "enable": True}],
         }
         bridge = make_bridge({
-            "group_mode": "all",
             "owner_tool_qq": "111",
             "discord_routes": {"my-discord": {
                 "enabled": True, "owner_id": "111", "owner_umo": bound,
@@ -1562,12 +1580,12 @@ class DiscordRouteTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def event(*, private=False, session="600", sender="111", mention=False):
-        event = FakeEvent("Coo，你好", private=private, group_id=session, sender_id=sender, message_id="701")
+        event = FakeEvent("Coo，你好", messages=[At("999")] if mention else [], private=private, group_id=session,
+                          sender_id=sender, message_id="701")
         kind = "FriendMessage" if private else "GroupMessage"
         event.unified_msg_origin = f"my-discord:{kind}:{session}"
         event.get_platform_id = lambda: "my-discord"
         event.get_platform_name = lambda: "discord"
-        event.is_mentioned = lambda: mention
         return event
 
     async def test_safe_mode_binds_native_dm_for_the_configured_sender(self):
@@ -1594,7 +1612,7 @@ class DiscordRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(frame["owner"])
         self.assertFalse(frame["can"]["screenshot"])
 
-    async def test_full_mode_requires_channel_allowlist_and_real_mention(self):
+    async def test_full_mode_uses_channel_allowlist_and_native_llm_hook(self):
         bridge = self.make_discord_bridge(supports_discord=False)
         await bridge.observe_all_messages(self.event(mention=True))
         self.assertEqual(bridge.server.pushed, [])
@@ -1649,11 +1667,70 @@ class NativeInstanceTests(unittest.IsolatedAsyncioTestCase):
         event.send = mock.AsyncMock()
         return event
 
-    async def save(self, instance, **policy):
+    async def save(self, instance, *, confirm_preempt=None, confirmed=True, **policy):
         row = next(row for row in self.bridge._instance_view()["instances"] if row["id"] == instance)
         self.bridge._save_instance_policy({
-            "instance": instance, "version": row["version"], "policy": policy, "confirmed": True,
+            "instance": instance, "version": row["version"], "policy": policy, "confirmed": confirmed,
+            "confirmPreempt": confirm_preempt,
         })
+
+    async def test_delivery_settings_require_separate_confirmations_and_follow_native_scope(self):
+        bridge = self.bridge
+        instance = "work-chat"
+        group = self.event(private=False)
+        await self.save(instance, enabled=True, mode="full", owner_id="zhangsan", private_mode="all",
+                        group_allow=[group.unified_msg_origin])
+        with self.assertRaisesRegex(ValueError, "私聊抢占"):
+            await self.save(instance, private_trigger="preempt", confirmed=False)
+        with self.assertRaisesRegex(ValueError, "群聊或频道抢占"):
+            await self.save(instance, private_trigger="preempt", group_trigger="preempt",
+                            confirm_preempt={"private": True}, confirmed=False)
+        with self.assertRaisesRegex(ValueError, "合批或抢占"):
+            await self.save(instance, private_trigger="flush")
+        await self.save(instance, private_trigger="preempt", confirm_preempt={"private": True}, confirmed=False)
+
+        private = self.event()
+        await bridge.observe_all_messages(private)  # 绑定本实例主人。
+        await bridge.observe_all_messages(private)
+        await bridge.on_llm_request(private, None)
+        await bridge.observe_all_messages(group)
+        await bridge.on_llm_request(group, None)
+        self.assertEqual([(item["conv"]["kind"], item["deliveryTrigger"]) for item in bridge.server.pushed], [
+            ("private", "preempt"), ("group", "debounce"),
+        ])
+        routes = {row["id"]: row for row in bridge._platform_routes()}
+        self.assertEqual(routes[instance]["privateTrigger"], "preempt")
+        self.assertEqual(routes[instance]["groupTrigger"], "debounce")
+        self.assertNotIn("groupTrigger", routes["other-work"])
+        self.assertEqual(routes["default"]["groupTrigger"], "debounce")
+
+    async def test_group_trigger_is_saved_in_safe_mode_and_requires_confirmation_when_opened(self):
+        bridge = self.bridge
+        instance = "work-chat"
+        await self.save(instance, enabled=True, owner_id="zhangsan", group_scope="all", group_trigger="preempt")
+        instance_row = next(row for row in bridge._instance_view()["instances"] if row["id"] == instance)
+        self.assertEqual(instance_row["policy"]["group_trigger"], "preempt")
+        self.assertNotIn("groupTrigger", instance_row)
+        with self.assertRaisesRegex(ValueError, "群聊或频道抢占"):
+            await self.save(instance, mode="full")
+        await self.save(instance, mode="full", confirm_preempt={"group": True})
+        group = self.event(private=False)
+        await bridge.observe_all_messages(group)
+        await bridge.on_llm_request(group, None)
+        self.assertEqual(bridge.server.pushed[-1]["deliveryTrigger"], "preempt")
+
+    async def test_owner_waiting_for_binding_requires_prospective_private_confirmation(self):
+        instance = "work-chat"
+        with self.assertRaisesRegex(ValueError, "私聊抢占"):
+            await self.save(instance, enabled=True, owner_id="zhangsan", private_trigger="preempt")
+        await self.save(instance, enabled=True, owner_id="zhangsan", private_trigger="preempt",
+                        confirm_preempt={"private": True})
+        event = self.event()
+        await self.bridge.observe_all_messages(event)
+        self.assertEqual(self.bridge.server.pushed, [])
+        await self.bridge.observe_all_messages(event)
+        await self.bridge.on_llm_request(event, None)
+        self.assertEqual(self.bridge.server.pushed[-1]["deliveryTrigger"], "preempt")
 
     async def test_discovery_and_mixed_mode_bindings(self):
         bridge = self.bridge
