@@ -59,13 +59,18 @@ def native_local_chat(event, config: dict) -> bool:
     # builder evaluates the additional model-specific wake prefix.
     prefix = config.get("provider_settings", {}).get("wake_prefix", "")
     if prefix:
-        from astrbot.core.astr_main_agent import _matches_provider_wake_prefix
+        try:
+            from astrbot.core.agent_input import matches_provider_wake_prefix
+        except ModuleNotFoundError as exc:
+            if exc.name not in ('astrbot.core.agent_input', 'astrbot.core'):
+                raise
+            from astrbot.core.astr_main_agent import _matches_provider_wake_prefix as matches_provider_wake_prefix
 
         wakes = config.get("wake_prefix", ())
         for wake in (wakes,) if isinstance(wakes, str) else wakes:
             if prefix.startswith(wake):
                 prefix = prefix[len(wake):]
-        return _matches_provider_wake_prefix(event, prefix)
+        return matches_provider_wake_prefix(event, prefix)
     return True
 
 

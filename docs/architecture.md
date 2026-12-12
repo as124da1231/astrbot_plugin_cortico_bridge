@@ -394,23 +394,13 @@ live_stream_companion 的直播上下文 / Live2D 标签
 
 ```bash
 # 插件
-python -m unittest discover -s tests
+python -m py_compile main.py bridge.py diagnostics.py service_protocol.py
+node --check views/status/app.js
 
 # World
 pnpm typecheck
-pnpm test
+pnpm build:web
 ```
-
-当前：
-
-```text
-插件 unittest     以当前运行结果为准
-World Vitest      全部通过
-World typecheck   通过
-前端 app.js       node --check 通过
-```
-
-用例数量随版本变化，以实际输出为准。
 
 实机验证：
 

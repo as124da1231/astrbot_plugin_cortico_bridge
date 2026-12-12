@@ -153,10 +153,10 @@ MAX_IMAGE_TOTAL_B64 = 10 * 1024 * 1024
 # 工具回执的长度上限：再长就截断，别把上下文撑爆。
 MAX_TOOL_RESULT = 4000
 
-def component_files(files: list[dict[str, str]]) -> list[dict[str, str]]:
+def component_files(files: list[dict[str, str]], limit=2) -> list[dict[str, str]]:
     safe = []
     remaining = MAX_COMPONENT_FILE_BYTES
-    for file in files[:MAX_COMPONENT_FILES]:
+    for file in files[:min(limit, MAX_COMPONENT_FILES)]:
         name = attachment_name(file.get("name"))
         mime = _s(file.get("mime"))
         encoded = _s(file.get("base64"))
@@ -217,10 +217,41 @@ def _parse_image(raw: Any) -> tuple[dict | None, str, str]:
         )
     if not mime.startswith("image/"):
         return None, codes.IMAGE_BAD_TYPE, f"不支持的图片类型 {mime}"
-    return {"mime": mime, "base64": b64}, "", ""
+    source = _s(raw.get("source")).strip()
+    out = {"mime": mime, "base64": b64}
+    if source in ("screenshot", "chat_sticker"):
+        out["source"] = source
+    return out, "", ""
 
 
 #: 一条消息最多 @ 多少人；@全体 用 "all" 表示。
+
+FACES_MAX = 5
+
+
+def _parse_faces(raw: Any) -> tuple[list[int], str, str]:
+    """校验 send 帧里的 faces（QQ 原生黄豆表情 ID 列表）。"""
+    if raw is None:
+        return [], "", ""
+    if not isinstance(raw, list):
+        return [], codes.BAD_FACES, "faces 必须是表情 ID 数组"
+    if len(raw) > FACES_MAX:
+        return [], codes.BAD_FACES, f"一条消息最多附带 {FACES_MAX} 个原生表情"
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool):
+            return [], codes.BAD_FACES, "表情 ID 必须是非负整数"
+        if isinstance(item, int):
+            fid = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            fid = int(item.strip())
+        else:
+            return [], codes.BAD_FACES, "表情 ID 必须是 0–1000 的整数"
+        if not 0 <= fid <= 1000:
+            return [], codes.BAD_FACES, "表情 ID 超出有效范围（0–1000）"
+        out.append(fid)
+    return out, "", ""
+
 AT_MAX = 10
 
 
@@ -307,6 +338,7 @@ class BridgeServer:
         self._mode_ready = False
         self._pending_full: tuple[str, int, str, float] | None = None
         self._turn_scopes: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._admin_private_turns: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._active_requests: set[tuple[int, str]] = set()
         self._server = None
         self._client = None
@@ -396,6 +428,10 @@ class BridgeServer:
             self._tick_task = asyncio.create_task(self._tick_loop())
         return True
 
+    def _health_fields(self):
+        health = getattr(self, 'health', None)
+        return {'health': health()} if health and self.capabilities.get('bridge_health') is True else {}
+
     async def _tick_loop(self) -> None:
         """应用层心跳：光靠 WS ping 在某些代理/休眠后会停，任何一帧都能刷新对端活跃时间。"""
         while True:
@@ -406,6 +442,7 @@ class BridgeServer:
                 await self._client.send(
                     json.dumps({
                         "t": "tick", "ts": time.time(),
+                        **self._health_fields(),
                         "modeApprovalPending": bool(self.pending_mode_approval()),
                         **({"platformRoutes": self._platform_routes()} if self.supports_multiple_platforms else {}),
                     }, ensure_ascii=False)
@@ -475,6 +512,7 @@ class BridgeServer:
                 return "unknown"
             if not accepted:
                 self._turn_scopes.pop((_s(frame.get("umo")), _s(frame.get("id"))), None)
+                self._admin_private_turns.pop((_s(frame.get("umo")), _s(frame.get("id"))), None)
             return "accepted" if accepted else "declined"
         except asyncio.TimeoutError:
             return "unknown"
@@ -503,10 +541,16 @@ class BridgeServer:
             obj = {**obj, "modeRevision": self._mode_revision}
             if obj.get("kind") != "notice":
                 key = (_s(obj.get("umo")), _s(obj.get("id")))
-                self._turn_scopes[key] = time.monotonic()
+                now_mono = time.monotonic()
+                self._turn_scopes[key] = now_mono
                 self._turn_scopes.move_to_end(key)
                 while len(self._turn_scopes) > 500:
                     self._turn_scopes.popitem(last=False)
+                if obj.get("isAdminPrivate") is True:
+                    self._admin_private_turns[key] = now_mono
+                    self._admin_private_turns.move_to_end(key)
+                    while len(self._admin_private_turns) > 200:
+                        self._admin_private_turns.popitem(last=False)
         try:
             await client.send(json.dumps(obj, ensure_ascii=False))
             self.last_frame_at = time.time()
@@ -514,6 +558,7 @@ class BridgeServer:
         except Exception as exc:  # noqa: BLE001
             if key is not None:
                 self._turn_scopes.pop(key, None)
+                self._admin_private_turns.pop(key, None)
             logger.warning(f"Cortico Bridge: 发送失败 —— {exc}")
             return False
 
@@ -576,6 +621,7 @@ class BridgeServer:
             visible_conversations.append(item)
         return {
             "t": "ready",
+            **self._health_fields(),
             "channel": "qq",
             # 第一条 QQ 事件到达后由上层补上；早期为空。
             "self": {"id": self.self_id, "name": self.self_name},
@@ -638,6 +684,7 @@ class BridgeServer:
         self._mode_ready = False
         self._mode_revision = uuid4().hex
         self._turn_scopes.clear()
+        self._admin_private_turns.clear()
         self._acks.clear()
 
     def _apply_mode(self, mode: str) -> None:
@@ -779,6 +826,8 @@ class BridgeServer:
                 self.connected_at = time.time()
                 self.last_frame_at = time.time()
                 self.capabilities = caps if isinstance(caps, dict) else {}
+                version = _s(first.get('worldVersion'))
+                self.world_version = version if re.fullmatch(r'\d{1,4}\.\d{1,4}\.\d{1,4}', version) else ''
                 # 新连接意味着对端可能重启过，rid 会从头开始；旧 ack 不能
                 # 带过来，否则第一条 a-1 可能拿到上一次的结果。发送锁不随
                 # 连接清空：旧任务可能还持有它，清了会让同群发送并发。
@@ -786,6 +835,7 @@ class BridgeServer:
                 self._mode_ready = False
                 self._pending_full = None
                 self._turn_scopes.clear()
+                self._admin_private_turns.clear()
                 self._epoch += 1
                 epoch = self._epoch
                 registered = True
@@ -829,7 +879,7 @@ class BridgeServer:
                 if kind in ("send", "tool"):
                     rid = _s(frame.get("rid"))
                     if self._save_mode and (not rid or not self._mode_ready or frame.get("modeRevision") != self._mode_revision):
-                        await self._reject_request(websocket, frame, "mode_unsynced", "模式未同步或本轮已结束")
+                        await self._reject_request(websocket, frame, codes.MODE_UNSYNCED, "模式未同步或本轮已结束")
                         continue
                     if (epoch, rid) in self._active_requests:
                         continue
@@ -905,10 +955,35 @@ class BridgeServer:
             stamp = self._turn_scopes.get((umo, turn))
             if stamp is not None and time.monotonic() - stamp <= 600:
                 return ""
+            origin_umo = _s(frame.get("originUmo")).strip()
+            if origin_umo and origin_umo != umo and self.mode == "full":
+                adm_stamp = self._admin_private_turns.get((origin_umo, turn))
+                if (adm_stamp is not None and time.monotonic() - adm_stamp <= 600
+                        and self._scope_mode(origin_umo) == "full"
+                        and self._scope_mode(umo) == "full"
+                        and self._target_allowed(umo)):
+                    return ""
         elif not turn and self.mode == "full" and actor == {"kind": "desktop"}:
             if sending:
                 if (self._has_credentials(websocket) and self._scope_mode(umo) == "full"
                         and umo in self._desktop_targets()):
+                    return ""
+            elif frame.get("t") == "tool" and _s(frame.get("name")) in ("cortico_react_message", "cortico_recall_message"):
+                raw_args = frame.get("args")
+                target_umo = _s((raw_args.get("umo") if isinstance(raw_args, dict) else "") or umo).strip()
+                parsed_target = parse_umo(target_umo)
+                routes = self._platform_routes()
+                desktop_ok = (
+                    not self._instance_managed()
+                    or any(
+                        route.get("id") == parsed_target[0] and route.get("desktopOwner") is True
+                        for route in routes
+                    )
+                ) if parsed_target else False
+                if (self._authorized_owner(websocket) and parsed_target
+                        and desktop_ok
+                        and self._scope_mode(target_umo) == "full"
+                        and target_umo in self._desktop_targets()):
                     return ""
             elif self._authorized_owner(websocket):
                 return ""
@@ -1022,6 +1097,7 @@ class BridgeServer:
             # 被引用的文字可能含有全体或角色提及，避免原样转发触发通知。
             text = re.sub(r"@(?=everyone\b|here\b|&[0-9]+>)", "@\u200b", text)
         image, image_code, image_note = _parse_image(frame.get("image"))
+        faces, faces_code, faces_note = _parse_faces(frame.get("faces"))
         used_voice = False
         uncertain = False
         # code 进 ack.error（只放英文稳定码），err 进 ack.note（中文说明）。
@@ -1030,6 +1106,8 @@ class BridgeServer:
 
         if image_code:
             ok, code, err = False, image_code, image_note
+        elif faces_code:
+            ok, code, err = False, faces_code, faces_note
         elif at_code:
             ok, code, err = False, at_code, at_note
         elif umo_code:
@@ -1039,8 +1117,12 @@ class BridgeServer:
                 if umo_code == codes.INVALID_UMO
                 else "UMO 与会话参数不一致"
             )
-        elif not text and image is None:
+        elif not text and image is None and not faces:
             ok, code, err = False, codes.EMPTY_MESSAGE, "正文和图片都是空的"
+        elif voice and faces:
+            ok, code, err = False, codes.BAD_FACES, "语音和原生表情不能是同一条消息"
+        elif channel != "qq" and faces:
+            ok, code, err = False, codes.BAD_FACES, "只有 QQ 实例支持发送原生黄豆表情"
         elif voice and not text.strip():
             ok, code, err = False, codes.VOICE_NEEDS_TEXT, "语音需要正文"
         elif voice and image is not None:
@@ -1048,15 +1130,15 @@ class BridgeServer:
         elif voice and at:
             ok, code, err = False, codes.VOICE_AT_CONFLICT, "语音和 @ 不能是同一条消息"
         elif channel != "qq" and "all" in at:
-            ok, code, err = False, "scope_denied", "该平台只允许点名具体成员"
+            ok, code, err = False, codes.SCOPE_DENIED, "该平台只允许点名具体成员"
         elif conv_kind not in ("group", "private") or not conv_id:
             ok, code, err = False, codes.BAD_SESSION, "会话参数不合法"
         elif self._save_mode and self._scope_mode(umo) == "safe" and (conv_kind != "private" or image is not None or at):
-            ok, code, err = False, "scope_denied", "安全模式仅允许回复已授权的主人私聊"
+            ok, code, err = False, codes.SCOPE_DENIED, "安全模式仅允许回复已授权的主人私聊"
         elif (denied := self._authorize_turn(websocket, frame, umo, sending=True)):
-            ok, code, err = False, "scope_denied", denied
+            ok, code, err = False, codes.SCOPE_DENIED, denied
         elif self._save_mode and reply_to and (umo, reply_to) not in self._turn_scopes:
-            ok, code, err = False, "scope_denied", "引用须使用本会话中已核实的消息"
+            ok, code, err = False, codes.SCOPE_DENIED, "引用须使用本会话中已核实的消息"
         else:
             # 同一个会话的发送串行，保证聊天顺序；不同会话互不堵。
             key = umo or f"{conv_kind}:{conv_id}"
@@ -1073,11 +1155,18 @@ class BridgeServer:
                 try:
                     denied = self._authorize_turn(websocket, frame, umo, sending=True)
                     if epoch != self._epoch or (self._save_mode and frame.get("modeRevision") != self._mode_revision) or denied:
-                        ok, note, used_voice, uncertain, raw_code = False, denied or "桥已重新连接", False, False, "scope_denied"
+                        ok, note, used_voice, uncertain, raw_code = False, denied or "桥已重新连接", False, False, codes.SCOPE_DENIED
                     else:
+                        extra_send_kw: dict[str, Any] = {}
+                        if self._instance_managed():
+                            extra_send_kw["turn"] = _s(frame.get("turn"))
+                        if faces:
+                            extra_send_kw["faces"] = faces
+                        if frame.get("originUmo"):
+                            extra_send_kw["origin_umo"] = _s(frame.get("originUmo")).strip()
                         ok, note, used_voice, uncertain, raw_code = await self._on_send(
                             conv_kind, conv_id, text, reply_to, platform, image, voice, umo, at,
-                            **({"turn": _s(frame.get("turn"))} if self._instance_managed() else {}),
+                            **extra_send_kw,
                         )
                     code = _s(raw_code).strip()
                     err = _s(note)
@@ -1141,9 +1230,9 @@ class BridgeServer:
         elif actor is not None and not self._authorized_owner(websocket):
             identity_code = codes.OWNER_AUTH_REQUIRED
         elif self._authorize_turn(websocket, frame, _s(frame.get("umo"))):
-            identity_code = "scope_denied"
+            identity_code = codes.SCOPE_DENIED
         elif self._save_mode and (self._scope_mode(_s(frame.get("umo"))) if turn else self.mode) == "safe" and name not in ("cortico_read_message_component", "cortico_authorize_history"):
-            identity_code = "scope_denied"
+            identity_code = codes.SCOPE_DENIED
 
         if identity_code:
             payload = {"t": "tool-ack", "rid": rid, "ok": False, "error": identity_code}
@@ -1163,6 +1252,8 @@ class BridgeServer:
                 options = {"scope": _s(frame.get("umo"))} if self._save_mode else {}
                 if self._instance_managed() and "instance" in frame:
                     options["instance"] = _s(frame["instance"]).strip()
+                if frame.get("originUmo"):
+                    options["origin_umo"] = _s(frame.get("originUmo")).strip()
                 ok, text = await self._on_tool(name, args, turn, actor, **options)
             except Exception as exc:  # noqa: BLE001 - 异常原文可能包含媒体地址或凭据
                 logger.error("Cortico Bridge: 工具执行失败 name=%s（%s）", name, type(exc).__name__)
@@ -1179,7 +1270,7 @@ class BridgeServer:
                 if text.audio is not None and self.capabilities.get("component_audio") is True:
                     payload["audio"] = text.audio
                 if text.files and self.capabilities.get("component_files") is True:
-                    files = component_files(text.files)
+                    files = component_files(text.files, text.media_limit)
                     if files:
                         payload["files"] = files
             else:
@@ -1198,6 +1289,12 @@ class BridgeServer:
         if websocket is not self._client:
             return
         kind = _s(frame.get("t"))
+
+        if kind == 'health-probe' and self.connected and self.capabilities.get('bridge_health') is True:
+            rid = frame.get('rid')
+            if isinstance(rid, str) and re.fullmatch(r'[a-z0-9-]{1,48}', rid):
+                await self._send_to(websocket, {'t': 'health-reply', 'rid': rid, **self._health_fields()})
+            return
 
         if kind == "msg-ack":
             pending = self._message_receipts.get(_s(frame.get("deliveryId")))

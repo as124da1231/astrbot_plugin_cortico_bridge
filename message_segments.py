@@ -19,12 +19,14 @@ LABELS = {
     "nodes": "合并转发", "poke": "戳一戳", "reply": "引用", "forward": "合并转发",
     "rps": "猜拳", "dice": "骰子", "shake": "抖动", "share": "链接分享",
     "contact": "联系人分享", "location": "位置", "music": "音乐",
+    "actionrow": "按钮行", "button": "按钮", "buttoninteraction": "按钮点击",
     "json": "卡片", "unknown": "未知组件",
 }
 MAX_DEPTH = 5
 MAX_SEGMENTS = 120
-MAX_FORWARD_NODES = 100
-MAX_COMPONENT_FILES = 2
+MAX_COMPONENT_PATH = 24
+MAX_COMPONENT_TEXT = 24_000
+MAX_COMPONENT_FILES = 8
 MAX_COMPONENT_FILE_BYTES = 6 * 1024 * 1024
 READ_COMPONENT_TOOL = "cortico_read_message_component"
 _FILE_ID = re.compile(r"[a-zA-Z0-9_+=./-]{1,512}")
@@ -39,6 +41,7 @@ class ComponentReceipt:
     images: list[dict] = field(default_factory=list)
     audio: dict[str, str] | None = None
     files: list[dict[str, str]] = field(default_factory=list)
+    media_limit: int = 2
 
 
 @dataclass(slots=True)
@@ -55,6 +58,7 @@ class ComponentPage:
     total: int
     media: dict[int, str | AttachmentSource]
     origins: dict[int, str] = field(default_factory=dict)
+    settings: dict | None = None
 
 
 # Wire keys map to the field names used by typed components and raw OneBot segments.
@@ -75,12 +79,56 @@ _FIELDS = {
     "poke": {"id": ("id",), "target": ("qq", "target_id"), "kind": ("_type", "type")},
     "rps": {"result": ("result", "value")},
     "dice": {"result": ("result", "value")},
-    "share": {"title": ("title",), "text": ("content",), "url": ("url",)},
+    "share": {"cover": ("image",), "title": ("title",), "text": ("content",), "url": ("url",)},
     "contact": {"id": ("id",), "kind": ("_type", "type"), "name": ("name",)},
     "location": {"lat": ("lat",), "lon": ("lon",), "title": ("title",), "text": ("content",)},
-    "music": {"id": ("id",), "kind": ("_type", "type"), "title": ("title",), "text": ("content",), "url": ("url",)},
+    "music": {"cover": ("image",), "audio": ("audio",), "id": ("id",), "kind": ("_type", "type"), "title": ("title",), "text": ("content",), "url": ("url",)},
+    "actionrow": {"text": ("fallback_text",)},
+    "button": {"title": ("label",), "style": ("style",)},
+    "buttoninteraction": {"id": ("source_message_id",)},
     "unknown": {"text": ("text", "summary", "alt"), "id": ("id", "emoji_id")},
 }
+
+
+# Values are persisted by AstrBot. The same schema supplies validation and the console controls.
+COMPONENT_OPTIONS = {
+    "text_limit": {"label": "单个组件正文", "min": 1, "max": MAX_COMPONENT_TEXT, "default": 1600, "unlimited": True},
+    "page_size": {"label": "每页最多条目", "min": 1, "max": 120, "default": 8},
+    "scan_depth": {"label": "自动展开层数", "min": 1, "max": MAX_COMPONENT_PATH, "default": 5, "unlimited": True},
+    "scan_limit": {"label": "自动检查组件数", "min": 1, "max": 2_147_483_647, "default": 256, "unlimited": True},
+    "media_count": {"label": "每批原件数量", "min": 0, "max": MAX_COMPONENT_FILES, "default": 2},
+    "media_mib": {"label": "每批原件总大小", "min": 1, "max": MAX_COMPONENT_FILE_BYTES // (1024 * 1024), "default": 6},
+}
+COMPONENT_DEFAULTS = {key: spec["default"] for key, spec in COMPONENT_OPTIONS.items()} | {"summary_only": []}
+# Keep identifiers needed for routing a reference and media handles in either display mode.
+SUMMARY_FIELDS = {"plain": ("text",), "json": ("app", "title", "forward_id"),
+    "at": ("id", "name"), "reply": ("id", "text"), "node": ("id", "name"), "forward": ("id",),
+    "image": ("summary",), "record": ("text",), "music": ("title", "id"), "share": ("title",),
+    "file": ("name",), "video": ("name",), "button": ("title",), "actionrow": ("text",),
+    "buttoninteraction": ("id",), "unknown": ("kind", "text"), "face": ("id",), "poke": ("target",),
+    "rps": ("result",), "dice": ("result",), "contact": ("id",), "location": ("title",)}
+
+def component_fields(kind):
+    if kind == "json":
+        return ["app", "title", "text", "url", "cover", "forward_id"]
+    keys = list(_FIELDS.get(kind, {}))
+    if kind == "unknown":
+        keys.append("kind")
+    return keys
+
+def validated_component_settings(value):
+    if not isinstance(value, dict) or set(value) != set(COMPONENT_DEFAULTS):
+        raise ValueError("组件配置字段不完整，请刷新后重试。")
+    for key, rule in COMPONENT_OPTIONS.items():
+        item = value[key]
+        if item is None and rule.get("unlimited"):
+            continue
+        if type(item) is not int or not rule["min"] <= item <= rule["max"]:
+            raise ValueError(f'{rule["label"]}须填写 {rule["min"]} 至 {rule["max"]} 的整数。')
+    kinds = value["summary_only"]
+    if not isinstance(kinds, list) or any(not isinstance(k, str) or k not in LABELS for k in kinds):
+        raise ValueError("包含无效的组件类型。")
+    return {**value, "summary_only": sorted(set(kinds))}
 
 
 def _read(obj, key):
@@ -147,7 +195,7 @@ def _attachment_source(kind, item, data, onebot_files, hosted):
     return None
 
 
-def _card_fields(raw):
+def _card_fields(raw, text_limit=1600):
     if isinstance(raw, str) and len(raw) <= 64_000:
         try:
             raw = json.loads(raw)
@@ -163,10 +211,10 @@ def _card_fields(raw):
     for slot in slots:
         for key, names in {
             "app": ("app", "view"), "title": ("title", "prompt"),
-            "text": ("desc", "description", "summary"), "url": ("jumpUrl", "qqdocurl", "url"),
+            "cover": ("preview", "image"), "text": ("desc", "description", "summary"), "url": ("jumpUrl", "qqdocurl", "url"),
         }.items():
-            value = _first(slot, *names)
-            if key == "url":
+            value = _first(slot, *names, limit=text_limit if key == "text" else 320)
+            if key in ("url", "audio", "cover"):
                 value = _safe_link(value)
             if value:
                 fields.setdefault(key, value)
@@ -191,14 +239,16 @@ def _nodes(value):
                 "content": _read(row, "content") or _read(row, "message") or _read(row, "raw_message"),
             },
         }
-        for row in value[:MAX_FORWARD_NODES]
+        for row in value
     ]
 
 
 def normalize_segments(
     chain, media_text=None, *, limit=MAX_SEGMENTS, quoted_images=None,
-    quoted_records=None, deferred_media=None, onebot_files=False, origins=None, hosted_nodes=False,
+    quoted_records=None, deferred_media=None, onebot_files=False, origins=None, hosted_nodes=False, settings=None,
 ):
+    policy = settings or COMPONENT_DEFAULTS
+    text_limit = policy["text_limit"] or MAX_COMPONENT_TEXT
     remaining = limit
     direct_images = sum(type(item).__name__ == "Image" for item in chain) if quoted_images is not None else 0
 
@@ -224,8 +274,8 @@ def normalize_segments(
                 kind = "unknown"
             fields = {}
             for key, keys in _FIELDS.get(kind, {}).items():
-                value = _first(data, *keys, limit=1600 if key == "text" else 320)
-                if key == "url":
+                value = _first(data, *keys, limit=text_limit if key == "text" else 320)
+                if key in ("url", "audio", "cover"):
                     value = _safe_link(value)
                 if kind in ("file", "video") and key == "name":
                     if not value and isinstance(item, dict) and kind == "file":
@@ -236,13 +286,15 @@ def normalize_segments(
             if original != kind:
                 fields["kind"] = original[:48]
             if name == "markdown":
-                fields["text"] = _first(data, "markdown", "content", "text", limit=1600)
+                fields["text"] = _first(data, "markdown", "content", "text", limit=text_limit)
             if kind == "json":
-                fields = _card_fields(_read(data, "data") or data)
+                fields = _card_fields(_read(data, "data") or data, text_limit)
             if kind == "at" and name == "atall":
                 fields.setdefault("id", "all")
             if depth == 0 and kind in ("record", "image") and media_text and media_text.get(index):
-                fields["text"] = media_text[index][:1600]
+                fields["text"] = media_text[index][:text_limit]
+            if kind in policy["summary_only"]:
+                fields = {key: value for key, value in fields.items() if key in SUMMARY_FIELDS.get(kind, ())}
             if kind in ("image", "record"):
                 fields["media_state"] = "described" if kind == "record" and fields.get("text") else "unavailable"
             elif kind in ("file", "video", "music"):
@@ -253,10 +305,13 @@ def normalize_segments(
             elif inside_reply and kind == "image" and quoted_images is not None and type(item).__name__ == "Image":
                 fields["slot"] = str(direct_images + len(quoted_images))
                 quoted_images.append(item)
-            child_key = {"reply": "chain", "node": "content", "nodes": "nodes", "forward": "content"}.get(kind)
+            child_key = {"actionrow": "buttons", "reply": "chain", "node": "content", "nodes": "nodes", "forward": "content"}.get(kind)
             nested = _read(data, child_key) if child_key else None
             if not nested and kind == "node":
                 nested = _read(data, "message")
+            if kind == "actionrow" and isinstance(nested, list):
+                nested = [({"type": "button", "data": child} if isinstance(child, dict) and "type" not in child else child)
+                          for child in nested]
             if kind == "forward" and isinstance(nested, list):
                 nested = _nodes(nested)
             if isinstance(nested, str) and kind == "node":
@@ -295,17 +350,17 @@ def normalize_segments(
 
 def event_segments(
     event, raw, media_text=None, quoted_images=None, quoted_records=None, deferred_media=None, *,
-    onebot_files=False, origins=None,
+    onebot_files=False, origins=None, settings=None,
 ):
     chain = event.get_messages() or []
     typed = normalize_segments(
         chain, media_text, quoted_images=quoted_images, quoted_records=quoted_records,
-        deferred_media=deferred_media, origins=origins,
+        deferred_media=deferred_media, origins=origins, settings=settings,
     )
     original = _read(raw, "message")
     if not isinstance(original, list) or not original:
         return typed
-    ordered = normalize_segments(original, deferred_media=deferred_media, onebot_files=onebot_files)
+    ordered = normalize_segments(original, deferred_media=deferred_media, onebot_files=onebot_files, settings=settings)
     # The adapter enriches quotes and mentions, but can drop failed files or merge
     # adjacent text. Raw order plus ID-based enrichment preserves both histories.
     enhanced = {
@@ -591,7 +646,7 @@ def audio_suffix(data):
     return ""
 
 
-async def fetch_forward(bot, reference, bot_id):
+async def fetch_forward(bot, reference, bot_id, settings=None):
     """Read a forward already present in an allowed message via its own bot."""
     routing = {"self_id": int(bot_id)} if str(bot_id).isdigit() else {}
     response = await asyncio.wait_for(
@@ -608,8 +663,8 @@ async def fetch_forward(bot, reference, bot_id):
         raise ValueError("adapter returned no forward messages")
     # Normalize one node at a time so long first messages cannot eat later entries.
     media, origins = {}, {}
-    segments = [normalize_segments([node], limit=32, deferred_media=media, onebot_files=True,
-                                   origins=origins, hosted_nodes=True)[0]
+    segments = [normalize_segments([node], deferred_media=media, onebot_files=True,
+                                   origins=origins, hosted_nodes=True, settings=settings)[0]
                 for node in _nodes(response)]
     return ComponentPage(segments, len(response), media, origins)
 

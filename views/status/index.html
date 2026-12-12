@@ -2,12 +2,10 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="description" content="Coo 桥控制台：管理平台接入、会话范围、工具和语音。" />
 <title>Coo 桥控制台</title>
 <script>
-  // 主题要在第一帧就定下来，避免深色系统先闪白：
-  // URL ?theme= 优先，其次系统 prefers-color-scheme。app.js 之后只在没有宿主主题时接管。
   try {
     var t = new URLSearchParams(location.search).get('theme');
     if (t !== 'dark' && t !== 'light') {
@@ -39,13 +37,29 @@
     <nav class="stack" aria-label="Coo 桥控制台">
       <div class="stacklabel">工作台</div>
       <button class="navitem active" type="button" data-panel="status" aria-current="page">
-        <span class="lbl">概览</span><span class="navdot" id="railDot" hidden aria-hidden="true"></span>
+        <span class="tag" aria-hidden="true"></span>
+        <span class="lbl">概览</span>
+        <span class="navdot" id="railDot" hidden aria-hidden="true"></span>
       </button>
-      <button class="navitem" type="button" data-panel="instances"><span class="lbl">实例接入</span></button>
-      <button class="navitem" type="button" data-panel="records"><span class="lbl">消息记录</span></button>
+      <button class="navitem" type="button" data-panel="instances">
+        <span class="tag" aria-hidden="true"></span>
+        <span class="lbl">实例接入</span>
+      </button>
+      <button class="navitem" type="button" data-panel="records">
+        <span class="tag" aria-hidden="true"></span>
+        <span class="lbl">消息记录</span>
+        <span class="navdot off" id="railErrDot" hidden title="有发送失败记录"></span>
+      </button>
       <div class="stacklabel">桥接管理</div>
-      <button class="navitem" type="button" data-panel="connection"><span class="lbl">连接与令牌</span></button>
-      <button class="navitem" type="button" data-panel="images" data-shared-nav><span class="lbl">共享能力</span><span class="navcount mono" id="railTools">—</span></button>
+      <button class="navitem" type="button" data-panel="connection">
+        <span class="tag" aria-hidden="true"></span>
+        <span class="lbl">连接与令牌</span>
+      </button>
+      <button class="navitem" type="button" data-panel="images" data-shared-nav>
+        <span class="tag" aria-hidden="true"></span>
+        <span class="lbl">共享能力</span>
+        <span class="navcount mono" id="railTools">—</span>
+      </button>
     </nav>
 
     <div class="railfoot">
@@ -53,7 +67,7 @@
         <span class="lamp" id="railLamp" aria-hidden="true"></span>
         <span id="railState">连接中…</span>
       </div>
-      <div class="addr mono" id="railAddr">—</div>
+      <button class="addrbtn" type="button" id="railAddr" title="点击复制连接地址">—</button>
     </div>
   </aside>
 
@@ -62,19 +76,20 @@
       <div class="headrow">
         <div class="headtext">
           <h1 class="pagetitle" id="pageTitle">概览</h1>
-          <p class="pagedesc" id="pageDesc">查看桥接状态和已配置的平台。</p>
+          <p class="pagedesc" id="pageDesc">查看两端通信、实例接入范围与最近活动。</p>
         </div>
         <div class="headmeta">
           <div class="headactions">
             <span class="headerstate" id="headState"><i aria-hidden="true"></i><span>连接中</span></span>
+            <button class="chip mono head-ws-chip" type="button" id="headWsCopy" title="点击复制 WebSocket 地址">ws://127.0.0.1:17999</button>
             <button class="btn sm" type="button" id="btnRestart" hidden title="按当前配置重新绑定监听地址、端口和 token">重开监听</button>
             <button class="btn sm danger" type="button" id="btnReset" hidden>清空统计</button>
           </div>
           <div class="headactions" id="actionsTools" hidden>
-            <button class="btn sm" type="button" id="btnReadOnly">只勾只读</button>
+            <button class="btn sm" type="button" id="btnReadOnly">只选只读</button>
             <button class="btn sm danger" type="button" id="btnClear">清空选择</button>
           </div>
-          <span class="versionbadge mono" id="versionBadge" title="Coo 桥版本">v—</span>
+          <span class="versionbadge mono" id="versionBadge" title="Coo 桥版本">v1.3.15</span>
         </div>
       </div>
     </header>
@@ -83,11 +98,14 @@
       <nav id="sharedTabs" class="workspace-tabs shared-tabs" aria-label="共享能力" hidden>
         <button type="button" data-open-panel="images">图片</button>
         <button type="button" data-open-panel="voice">语音</button>
-        <button type="button" data-open-panel="tools" hidden>工具授权</button>
+        <button type="button" data-open-panel="tools">工具授权</button>
+        <button type="button" data-open-panel="components">消息组件</button>
       </nav>
 
+      <!-- ============ 概览 ============ -->
       <div class="panel" id="panel-status">
-        <section class="overview">
+        <section class="overview" id="linkOverview">
+          <div class="link-path" id="linkPath" aria-label="链路状态"></div>
           <div class="herostate">
             <span class="lamp big" id="heroLamp" aria-hidden="true"></span>
             <div class="herotext">
@@ -97,94 +115,124 @@
             </div>
           </div>
           <div class="overview-actions">
-
+            <button class="btn sm" id="overviewCopyWs" type="button">复制地址</button>
             <button class="btn sm" id="overviewConnection" type="button" data-open-panel="connection">查看连接</button>
           </div>
         </section>
+        <button type="button" id="nextStep" class="next-step" hidden></button>
+
         <section class="platform-directory" aria-labelledby="platformTitle">
           <div class="section-row">
             <h2 id="platformTitle">机器人实例</h2>
             <button class="btn sm" type="button" data-open-panel="instances">管理实例</button>
           </div>
-          <div class="platform-grid" id="platformInstances" aria-live="polite">正在读取</div>
+          <div class="platform-grid" id="platformInstances" aria-live="polite">正在读取…</div>
         </section>
+
         <section class="traffic-overview" aria-labelledby="trafficTitle">
           <div class="section-row">
             <h2 id="trafficTitle">本次运行</h2>
             <button class="btn sm" type="button" data-open-panel="records">查看消息记录</button>
           </div>
           <div class="statgrid">
-            <article class="stat"><div class="k">交给 Coo</div><div class="v mono" id="mPushed">0</div></article>
-            <article class="stat"><div class="k">成功发出</div><div class="v mono" id="mSent">0</div></article>
-            <article class="stat"><div class="k">发送失败</div><div class="v mono" id="mFailed">0</div></article>
-            <button class="stat link" type="button" id="metricTools" hidden>
-              <span class="k">已授权工具</span><span class="v mono" id="mTools">0</span>
-            </button>
+            <button class="stat link" type="button" data-metric="accepted"><span class="k">已接管</span><span class="v mono" id="mPushed">0</span></button>
+            <button class="stat link" type="button" data-metric="out"><span class="k">成功发出</span><span class="v mono" id="mSent">0</span></button>
+            <button class="stat link" type="button" data-metric="skip"><span class="k">未接管</span><span class="v mono" id="mSkipped">0</span></button>
+            <button class="stat link" type="button" data-metric="unknown"><span class="k">结果未知</span><span class="v mono" id="mUnknown">0</span></button>
+            <button class="stat link" type="button" data-metric="err"><span class="k">发送失败</span><span class="v mono" id="mFailed">0</span></button>
           </div>
         </section>
+        <section class="activity"><div class="section-row"><h2>最近活动</h2><button type="button" class="linkbtn" id="metricTools">已授权工具 <span id="mTools">0</span> →</button></div><div id="activityRows" class="sheet"></div></section>
       </div>
 
+      <!-- ============ 连接与令牌 ============ -->
       <div class="panel connection-layout" id="panel-connection" hidden>
         <section class="sheet security">
-          <div class="sheethead"><div class="sheethead-text"><h2>连接设置</h2><div class="sh-desc">这些设置适用于整座桥。</div></div></div>
+          <div class="join-guide form-field"><label for="externalEndpoint">Coo 实际连接地址</label><input class="kvselect mono" id="externalEndpoint" placeholder="wss://你的域名/桥接路径" autocomplete="off" spellcheck="false" /><small>跨机时填写 Coo 可访问的地址，支持 WS 和 WSS。仅用于本次复制，不修改服务器监听。</small><button type="button" id="copyEndpoint" class="btn sm">复制连接地址</button></div>
+          <div class="sheethead">
+            <div class="sheethead-text">
+              <h2>连接设置</h2>
+              <div class="sh-desc">这些设置适用于整座桥，修改后点击应用重绑端口。</div>
+            </div>
+          </div>
           <form id="connectionSettings" class="managed-settings" novalidate>
-            <p class="bridge-hint" data-settings-message role="status">正在读取设置…</p>
-            <button class="btn sm" type="button" data-settings-retry hidden>重试</button>
-            <fieldset data-settings-fields hidden>
+            <p class="bridge-hint" id="connFormMsg" role="status"></p>
+            <fieldset id="connFields">
               <div class="form-grid">
-                <label class="cortico-switchrow form-wide"><input id="settingEnabled" type="checkbox" /><span class="cortico-switch" aria-hidden="true"></span>开启桥接监听</label>
+                <label class="cortico-switchrow form-wide">
+                  <input id="settingEnabled" type="checkbox" />
+                  <span class="cortico-switch" aria-hidden="true"></span>
+                  <span>开启桥接监听</span>
+                </label>
                 <div class="form-field">
                   <label for="settingHostMode">监听范围</label>
-                  <select id="settingHostMode" class="kvselect"><option value="local">仅本机</option><option value="remote">跨机 · 所有 IPv4 接口</option><option value="custom">指定地址</option></select>
+                  <select id="settingHostMode" class="kvselect">
+                    <option value="local">仅本机 (127.0.0.1)</option>
+                    <option value="remote">跨机 · 所有接口 (0.0.0.0)</option>
+                    <option value="custom">指定地址</option>
+                  </select>
                 </div>
-                <div class="form-field" id="settingHostRow" hidden><label for="settingHost">监听 IP 或主机名</label><input class="kvselect mono" id="settingHost" autocomplete="off" spellcheck="false" /></div>
-                <div class="form-field"><label for="settingPort">监听端口</label><input class="kvselect mono" id="settingPort" type="number" min="1" max="65535" step="1" required /></div>
-                <div class="form-field"><label for="settingMaxSends">每分钟发送上限（0 为不限）</label><input class="kvselect mono" id="settingMaxSends" type="number" min="0" step="1" required /></div>
+                <div class="form-field" id="settingHostRow" hidden>
+                  <label for="settingHost">监听 IP 或主机名</label>
+                  <input class="kvselect mono" id="settingHost" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="form-field">
+                  <label for="settingPort">监听端口</label>
+                  <input class="kvselect mono" id="settingPort" type="number" min="1" max="65535" step="1" required />
+                </div>
+                <div class="form-field">
+                  <label for="settingMaxSends">每分钟发送上限（0 为不限）</label>
+                  <input class="kvselect mono" id="settingMaxSends" type="number" min="0" step="1" required />
+                </div>
               </div>
-              <label class="consent-row" data-setting-confirm hidden><input type="checkbox" /> 确认修改接管或监听设置。现有连接可能会中断，需要按新地址重连。</label>
-              <div class="token-actions form-actions"><button class="btn sm primary" type="submit" disabled>应用连接设置</button></div>
+              <div class="rowbar actionbar">
+                <button class="btn sm" id="btnConnRevert" type="button" hidden>撤销</button>
+                <button class="btn sm primary" id="btnConnSave" type="submit" disabled>应用连接设置</button>
+              </div>
             </fieldset>
           </form>
         </section>
+
         <section class="sheet security">
           <div class="sheethead">
             <div class="sheethead-text">
               <h2>访问令牌</h2>
-              <div class="sh-desc">跨机连接需要令牌。同机回环的基础聊天可以留空。</div>
+              <div class="sh-desc">跨机连接需要令牌；同机回环可以免密直连。</div>
             </div>
-            <div class="token-actions">
-              <button class="btn sm" type="button" id="btnTokenCopy" title="把当前 token 复制到剪贴板">复制</button>
-              <button class="btn sm" type="button" id="btnTokenRotate" title="生成新 token（轮换）；当前 Coo 会断开，需要用新 token 重连">生成（轮换）</button>
-              <button class="btn sm danger" type="button" id="btnTokenClear" title="清除 token；跨机连接会失效">清除</button>
+            <div class="chips">
+              <button class="btn sm" type="button" id="btnTokenCopy">复制</button>
+              <button class="btn sm" type="button" id="btnTokenRotate">生成（轮换）</button>
+              <button class="btn sm danger" type="button" id="btnTokenClear">清除</button>
             </div>
           </div>
-          <div class="secgrid">
-            <div class="secitem">
+          <div class="statgrid" style="margin-top:14px;">
+            <div class="stat">
               <div class="k">监听地址</div>
-              <div class="v mono" id="kListen">—</div>
+              <div class="v mono" style="font-size:15px;" id="kListen">—</div>
               <small id="kListenNote">—</small>
             </div>
-            <div class="secitem">
+            <div class="stat">
               <div class="k">访问 token</div>
-              <button class="v tokenbtn" type="button" id="kToken" title="点击复制 token" aria-describedby="kTokenNote">—</button>
+              <button class="linkbtn mono" style="margin-top:8px;font-size:14px;font-weight:600;color:var(--ok);display:block;" type="button" id="kToken">—</button>
               <small id="kTokenNote" aria-live="polite">—</small>
             </div>
           </div>
-          <div class="tokenonce" id="tokenOnceBox" hidden>
-            <label class="tokenonce-k" for="tokenOnce">只显示这一次，复制给 Coo</label>
-            <div class="tokenonce-row">
+          <div class="form-section" id="tokenOnceBox" hidden>
+            <label for="tokenOnce" style="font-size:12.5px;color:var(--warn);font-weight:600;">新令牌只显示这一次，请复制给 Coo</label>
+            <div class="rowbar" style="margin-bottom:0;">
               <input class="kvselect grow mono" id="tokenOnce" type="text" readonly autocomplete="new-password" spellcheck="false" />
-              <button class="btn sm" type="button" id="btnTokenOnceCopy">复制</button>
+              <button class="btn sm primary" type="button" id="btnTokenOnceCopy">复制</button>
             </div>
-            <small class="tokenonce-hint" id="tokenOnceHint">替换 Coo 里保存的旧 token，否则它会一直重连失败。</small>
+            <small class="muted" id="tokenOnceHint">替换 Coo 里保存的旧 token，否则它会一直重连失败。</small>
           </div>
-          <div class="secfoot">
-            <span class="secfoot-k">本次运行已拒绝</span>
-            <span class="secfoot-v" id="kRefused">—</span>
+          <div class="rowbar" style="margin:14px 0 0;padding-top:12px;border-top:1px solid var(--line);justify-content:space-between;font-size:12px;color:var(--ink-dim);">
+            <span>本次运行已拦截异常握手</span>
+            <span class="mono" id="kRefused">没有</span>
           </div>
         </section>
       </div>
 
+      <!-- ============ 实例接入（Cortico 主从组件 + 即点即生效） ============ -->
       <div class="panel" id="panel-instances" hidden>
         <div class="instance-workspace">
           <aside class="sheet instance-directory" aria-labelledby="instanceDirectoryTitle">
@@ -192,111 +240,207 @@
               <div><h2 id="instanceDirectoryTitle">机器人实例</h2><p id="instanceCount"></p></div>
               <button class="btn sm" id="instanceReload" type="button">刷新</button>
             </div>
-            <div id="instanceSearchRow" class="form-field instance-search" hidden>
-              <label class="visually-hidden" for="instanceSearch">搜索实例</label>
-              <input id="instanceSearch" class="kvselect" type="search" placeholder="搜索实例" />
-            </div>
             <div class="instance-directory-list" id="instanceDirectory"></div>
             <div class="form-field instance-picker">
-              <label class="visually-hidden" for="instancePick">选择实例</label>
+              <label class="visually-hidden" for="instancePick">选择机器人实例</label>
               <select id="instancePick" class="kvselect"></select>
             </div>
           </aside>
+
           <div class="instance-detail">
             <p class="instance-notice" id="instanceFeedback" role="status"></p>
-            <form id="instanceForm" class="sheet instance-editor" hidden>
+            <div id="instanceForm" class="sheet instance-editor" hidden>
               <header class="instance-profile">
                 <div class="instance-identity">
                   <span class="instance-mark" id="instanceMark" aria-hidden="true"></span>
-                  <div><h2 id="instanceTitle"></h2><p id="instanceMeta"></p></div>
-                </div>
-                <div id="instanceEnable"></div>
-              </header>
-              <p class="instance-capability" id="instanceCapabilities" hidden></p>
-              <nav id="instanceTabs" class="workspace-tabs instance-tabs" aria-label="当前实例设置">
-                <button type="button" data-instance-tab="access" aria-current="page">接入</button>
-                <button type="button" data-instance-tab="groups" hidden>群聊与频道</button>
-                <button type="button" data-instance-tab="private" hidden>私聊</button>
-                <button type="button" data-instance-tab="desktop" hidden>桌面权限</button>
-              </nav>
-              <section class="instance-pane" id="instance-pane-access">
-                <div class="instance-settings-row">
-                  <div class="instance-setting-copy"><h3>接入模式</h3><p id="instanceModeHint"></p></div>
-                  <div id="instanceModeField"></div>
-                </div>
-                <div class="instance-settings-row">
-                  <div class="instance-setting-copy"><h3>主人绑定</h3><p id="instanceState"></p>
-                    <details id="instanceOwnerDetails" hidden><summary>查看私聊地址</summary><code id="instanceOwnerAddress"></code></details>
+                  <div>
+                    <h2 id="instanceTitle"></h2>
+                    <p id="instanceMeta"></p>
                   </div>
-                  <div id="instanceOwnerField"></div>
+                </div>
+                <label class="cortico-switchrow instance-toggle">
+                  <span>接入 Coo</span>
+                  <input id="instEnabled" type="checkbox" />
+                  <span class="cortico-switch" aria-hidden="true"></span>
+                </label>
+              </header>
+
+              <p class="instance-capability" id="instanceCapabilities" hidden></p>
+              <div id="effectiveScope" class="effective"></div>
+              <details class="session-check"><summary>检查一个会话</summary><div class="rowbar"><select id="checkSession" class="kvselect" aria-label="选择要检查的会话"></select><button type="button" class="btn sm" id="runCheck">只读检查</button></div><div id="checkResult" aria-live="polite"></div><p>检查当前配置和回复目标。唤醒词、指令拦截与平台送达需要真实消息才能确认。</p></details>
+
+              <nav id="instanceTabs" class="workspace-tabs instance-tabs" aria-label="当前实例设置">
+                <button type="button" data-instance-tab="access" aria-current="page">接入与范围</button>
+                <button type="button" data-instance-tab="desktop" hidden>桌面权限</button>
+                <button type="button" data-instance-tab="custom" hidden>自定义白名单</button>
+              </nav>
+
+              <!-- 页签 1：接入与范围（零绑定仪式、即点即存） -->
+              <section class="instance-pane" id="instance-pane-access" style="padding-bottom:16px;">
+                <div class="instance-settings-row wide-control">
+                  <div class="instance-setting-copy">
+                    <h3>对话范围</h3>
+                    <p id="instanceModeHint">选择只和管理员本人私聊，还是跟随 AstrBot 规则开放群聊与私聊。</p>
+                  </div>
+                  <div class="seg" id="instScopeSeg" role="group" aria-label="对话范围">
+                    <button class="segbtn" type="button" data-scope-val="safe">仅管理员私聊</button>
+                    <button class="segbtn" type="button" data-scope-val="follow">群聊与私聊</button>
+                    <button class="segbtn" type="button" data-scope-val="custom">自定义名单</button>
+                  </div>
+                </div>
+
+                <div class="instance-settings-row wide-control">
+                  <div class="instance-setting-copy">
+                    <h3>管理员识别</h3>
+                    <p id="instanceAdminHint">自动同步 AstrBot 管理员，免手填账号与私聊绑定。</p>
+                  </div>
+                  <label class="cortico-switchrow">
+                    <input id="instAutoAdmin" type="checkbox" />
+                    <span class="cortico-switch" aria-hidden="true"></span>
+                    <span>自动跟随 AstrBot</span>
+                  </label>
+                </div>
+
+                <div class="instance-settings-row" id="instManualOwnerRow" hidden>
+                  <div class="instance-setting-copy">
+                    <h3>指定主人账号</h3>
+                    <p>多管理员需要单独隔离时填写（如 QQ 号），改完自动保存。</p>
+                  </div>
+                  <div class="form-field">
+                    <input id="instOwnerId" class="kvselect mono" type="text" placeholder="例如 284910376" autocomplete="off" />
+                    <datalist id="instanceOwnerOptions"></datalist>
+                  </div>
+                </div>
+
+                <div class="instance-settings-row" id="instMuteRow" hidden style="grid-template-columns:minmax(0,1fr);">
+                  <div class="instance-setting-copy">
+                    <h3>对 Coo 单独屏蔽的群 / 会话</h3>
+                    <p>点击下方会话即可对 Coo 屏蔽或恢复，不影响 AstrBot 自身的斜杠指令。</p>
+                    <div class="instance-mute-chips" id="instMuteChips"></div>
+                  </div>
+                </div>
+
+                <div class="instance-settings-row wide-control">
+                  <div class="instance-setting-copy">
+                  <h3>私聊连续消息</h3>
+                    <p>「合批」会等对方短暂停顿后合并回复；「抢占」会在新消息到达时打断未发出的回复重算。</p>
+                  </div>
+                  <div class="seg" id="instTriggerSeg" role="group" aria-label="连续消息处理">
+                    <button class="segbtn" type="button" data-trig-val="debounce">合批（默认）</button>
+                    <button class="segbtn" type="button" data-trig-val="preempt">抢占</button>
+                  </div>
+                </div>
+                <div class="instance-settings-row wide-control" id="groupTriggerRow"><div class="instance-setting-copy"><h3>群聊与频道连续消息</h3><p>独立于私聊设置，群内多人接话建议使用合批。</p></div><div class="seg" id="groupTriggerSeg" role="group" aria-label="群聊投递方式"><button class="segbtn" type="button" data-trig-val="debounce">合批（默认）</button><button class="segbtn" type="button" data-trig-val="preempt">抢占</button></div></div>
+              </section>
+
+              <!-- 页签 2：桌面权限 -->
+              <section class="instance-pane" id="instance-pane-desktop" hidden style="padding-bottom:18px;">
+                <div class="instance-settings-row wide-control">
+                  <div class="instance-setting-copy">
+                    <h3>桌面借用管理员身份</h3>
+                    <p>允许你在 Coo 电脑端直接聊天时，使用此实例的管理员身份查群或调工具。</p>
+                  </div>
+                  <label class="cortico-switchrow">
+                    <input id="instDesktopTools" type="checkbox" />
+                    <span class="cortico-switch" aria-hidden="true"></span>
+                    <span>启用</span>
+                  </label>
+                </div>
+
+                <div class="instance-settings-row" id="instDesktopTargetsRow" style="grid-template-columns:minmax(0,1fr);">
+                  <div class="instance-setting-copy">
+                    <h3>桌面允许主动发消息的目标</h3>
+                    <p>从已知会话点选添加，Coo 即可在桌面轮次主动往这些群或私聊发消息。</p>
+                  </div>
+                  <div class="form-field">
+                    <div class="chips" id="instDesktopTargetChips"></div>
+                    <select id="instDesktopPicker" class="kvselect" style="max-width:340px;margin-top:6px;" aria-label="添加桌面发送目标"></select>
+                  </div>
                 </div>
               </section>
-              <section class="instance-pane" id="instance-pane-groups" hidden>
-                <div class="instance-pane-intro"><h3>群聊与频道</h3><p>选择可接入的会话。是否唤醒由 AstrBot 决定。</p></div>
-                <div class="instance-field-grid" id="instanceGroupFields"></div>
-              </section>
-              <section class="instance-pane" id="instance-pane-private" hidden>
-                <div class="instance-pane-intro"><h3>私聊</h3><p id="instancePrivateHint"></p></div>
-                <div class="instance-field-grid" id="instancePrivateFields"></div>
-              </section>
-              <section class="instance-pane" id="instance-pane-desktop" hidden>
-                <div class="instance-pane-intro"><h3>桌面权限</h3><p>允许 Coo 在桌面对话中使用此实例的工具或主动发送。</p></div>
-                <div class="instance-field-grid" id="instanceDesktopFields"></div>
-              </section>
-              <footer class="instance-actionbar">
-                <p id="instanceDraft" aria-live="polite"></p>
-                <div>
-                  <button class="btn sm" id="instanceDiscard" type="button" disabled>撤销未保存修改</button>
-                  <button class="btn sm primary" id="instanceSave" type="submit" disabled>保存实例配置</button>
+
+              <!-- 页签 3：自定义白名单（仅在选择「自定义名单」时显示，兼容旧部署） -->
+              <section class="instance-pane" id="instance-pane-custom" hidden style="padding-bottom:18px;">
+                <div class="instance-settings-row wide-control">
+                  <div class="instance-setting-copy">
+                    <h3>群聊范围</h3>
+                    <p id="instCustomScopeHint">控制自定义模式下的群聊放行方式；不会静默篡改已有旧配置。</p>
+                  </div>
+                  <div class="seg" id="instCustomGroupScopeSeg" role="group" aria-label="自定义群聊范围">
+                    <button class="segbtn" type="button" data-group-scope="all">全部群聊</button>
+                    <button class="segbtn" type="button" data-group-scope="allowlist">仅白名单群聊</button>
+                  </div>
                 </div>
-              </footer>
-            </form>
+                <p class="policy-hint warn" id="instCustomLegacyHint" hidden></p>
+                <p class="policy-hint" id="instCustomPrivateHint" hidden></p>
+                <div class="form-field"><label for="privateMode">私聊范围</label><select class="kvselect" id="privateMode"><option value="owner">仅主人</option><option value="off">关闭</option><option value="allowlist">指定名单</option><option value="all">全部私聊</option></select></div>
+                <div id="privateListRow" class="form-field"><label for="privateList">允许的私聊 · 每行一个完整会话标识</label><textarea class="kvselect mono" id="privateList" rows="3"></textarea></div>
+                <div class="instance-pane-intro" style="margin-top:12px;">
+                  <h3>桥内自定义放行群</h3>
+                  <p id="instCustomAllowDesc">每行填写一个群号或完整会话标识，失焦自动保存。日常推荐使用「群聊与私聊」直接跟随 AstrBot。</p>
+                </div>
+                <div class="form-field">
+                  <textarea id="instCustomAllow" class="kvselect mono" rows="4" placeholder="每行一个群号或 UMO"></textarea>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
-        <dialog class="sheet instance-dialog" id="instanceConfirm" aria-labelledby="instanceConfirmTitle" aria-describedby="instanceConfirmText">
-          <h2 id="instanceConfirmTitle">确认实例设置</h2>
-          <p id="instanceConfirmText"></p>
-          <fieldset class="instance-confirm-scopes" id="instanceConfirmScopes" hidden>
-            <legend>确认允许抢占的范围</legend>
-            <div id="instanceConfirmChoices"></div>
-          </fieldset>
-          <div class="token-actions"><button class="btn" id="instanceCancel" type="button" autofocus>取消</button>
-            <button class="btn primary" id="instanceAccept" type="button">确认并保存</button></div>
-        </dialog>
       </div>
 
+      <!-- ============ 消息记录 ============ -->
       <div class="panel" id="panel-records" hidden>
         <div class="cols">
           <section class="sheet msgcard">
             <div class="sheethead">
               <div class="sheethead-text">
                 <h2>收发消息</h2>
-                <div class="sh-desc">已接入实例的最近消息。</div>
+                <div class="sh-desc">最近 120 条记录。展开处理过程查看耗时与关联回包。</div>
               </div>
               <div class="chips filterchips" id="msgFilters" role="group" aria-label="按方向筛选消息">
                 <button class="chip on" type="button" data-msg="all" aria-pressed="true">全部</button>
                 <button class="chip" type="button" data-msg="in" aria-pressed="false">收到</button>
                 <button class="chip" type="button" data-msg="out" aria-pressed="false">发出</button>
                 <button class="chip" type="button" data-msg="at" aria-pressed="false">叫到</button>
+                <button class="chip" type="button" data-msg="accepted" aria-pressed="false">已接管</button>
+                <button class="chip" type="button" data-msg="skip" aria-pressed="false">未接管</button>
+                <button class="chip" type="button" data-msg="unknown" aria-pressed="false">未知</button>
+                <button class="chip" type="button" data-msg="err" aria-pressed="false">失败 <span id="errCountText"></span></button>
               </div>
             </div>
-            <div class="record-instance-filter">
-              <label class="visually-hidden" for="recordInstance">筛选机器人实例</label>
-              <select id="recordInstance" class="kvselect"><option value="">全部实例</option></select>
+
+            <div class="rowbar" style="margin:12px 0 0;">
+              <label class="searchbox">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.2 4.2" /></svg>
+                <input id="msgSearch" type="search" placeholder="搜索消息正文、发送人或群名…" autocomplete="off" spellcheck="false" />
+              </label>
+              <select id="recordInstance" class="kvselect" style="width:auto;min-width:150px;" aria-label="筛选机器人实例">
+                <option value="">全部实例</option>
+              </select>
             </div>
+
+            <div class="rowbar" id="lockedConvBar" style="margin:10px 0 0;" hidden>
+              <button class="chip on removable" type="button" id="btnClearConvLock">
+                <span class="chip-label" id="lockedConvLabel"></span>
+                <span class="chip-x" aria-hidden="true">×</span>
+              </button>
+            </div>
+
             <div class="liveband" id="liveband" data-live="retry">
               <span class="pulse" aria-hidden="true"></span>
               <span class="livelabel" id="liveLabel" aria-live="polite">连接中</span>
               <span class="grow"></span>
               <span class="mono dim count-pill" id="msgCount">0 条</span>
             </div>
+
             <div class="msglist" id="rows"></div>
+
             <div class="empty" id="empty">
               <div class="empty-orbit" aria-hidden="true">
                 <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 8-8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /><path d="M4 4v4h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
               </div>
-              <h3>还没有消息</h3>
-              <p>通过已接入的平台发送一条消息后，这里会显示收发记录。</p>
+              <h3>还没有匹配的消息</h3>
+              <p>通过已接入的平台收发消息后，这里会实时滚动显示记录。</p>
             </div>
           </section>
 
@@ -304,29 +448,29 @@
             <section class="sheet">
               <div class="sheethead">
                 <div class="sheethead-text">
-                  <h2>工具回执</h2>
+                  <h2>已知会话</h2>
+                  <div class="sh-desc">点选可按会话筛选左侧消息。</div>
                 </div>
               </div>
-              <div class="tlog" id="toolLog"></div>
-              <div class="compare placeholder left" id="toolLogEmpty">还没用过工具。</div>
+              <div class="clog" id="convLog"></div>
+              <div class="placeholder left" id="convLogEmpty">还没有登记的会话。</div>
             </section>
 
             <section class="sheet">
               <div class="sheethead">
                 <div class="sheethead-text">
-                  <h2>最近会话</h2>
+                  <h2>工具回执</h2>
                 </div>
               </div>
-              <div class="clog" id="convLog"></div>
-              <div class="compare placeholder left" id="convLogEmpty">还没有登记的会话。</div>
+              <div class="tlog" id="toolLog"></div>
+              <div class="placeholder left" id="toolLogEmpty">还没用过工具。</div>
             </section>
           </div>
         </div>
       </div>
 
-      <!-- ============ 群聊 ============ -->
+      <!-- ============ 工具授权 ============ -->
       <div class="panel" id="panel-tools" hidden>
-
         <section class="sheet toolhero">
           <div class="thsum">
             <div class="sh-kicker">工具授权</div>
@@ -334,12 +478,19 @@
             <div class="thlabel">个工具已交给 Coo</div>
           </div>
           <div class="thbody">
-            <p class="sh-desc">勾选后 Coo 会自己在需要时挑；没勾的它连名字都看不到。工具由 AstrBot 执行，权限按「触发这条消息的人」算。</p>
+            <div class="rowbar" style="justify-content:space-between;margin-bottom:6px;">
+              <label class="cortico-switchrow">
+                <input id="settingReviewedTools" type="checkbox" />
+                <span class="cortico-switch" aria-hidden="true"></span>
+                <span style="color:var(--ink);font-weight:500;">自动放行常规「读 / 写」工具（高危执行类仍需单独开启）</span>
+              </label>
+            </div>
+            <p class="sh-desc">开关和行内「读 / 写 / 执行」标签点击即自动保存并同步给 Coo，无需额外提交。</p>
             <div class="mixbar" id="mixBar" aria-hidden="true">
               <span class="m-read" id="mixRead"></span><span class="m-write" id="mixWrite"></span><span class="m-exec" id="mixExec"></span>
             </div>
             <div class="chips" id="mixLegend"></div>
-            <p class="toolnote" id="toolNote" hidden></p>
+            <p class="bridge-hint" id="toolSafeHint" style="color:var(--warn);" hidden>当前所有实例均为「仅管理员私聊」，暂不下发工具；在「实例接入」开启「群聊与私聊」后即刻生效。</p>
           </div>
         </section>
 
@@ -371,65 +522,45 @@
           <button class="btn sm" type="button" id="btnClearFilters">清除筛选</button>
         </div>
 
-        <div class="loadbox" id="toolLoading">
-          <div class="skelrow"></div>
+        <div class="loadbox" id="toolLoading" hidden>
           <div class="skelrow"></div>
           <div class="skelrow"></div>
         </div>
-
-        <div class="savebar" id="savebar" hidden>
-          <span class="dotpulse" aria-hidden="true"></span>
-          <span class="dirtytext" id="dirtyText">有未保存的改动</span>
-          <span class="grow"></span>
-          <button class="btn sm" type="button" id="btnRevert">撤销</button>
-          <button class="btn sm primary" type="button" id="btnSave">保存并同步</button>
-        </div>
-        <details class="sheet settings">
-          <summary><h2>已审查的工具风险</h2></summary>
-          <form id="toolRiskSettings" class="managed-settings settings-inner" novalidate>
-            <div class="sh-desc">风险分类会影响通配授权。未分类的工具按执行处理。</div>
-            <p class="bridge-hint" data-settings-message role="status">正在读取设置…</p>
-            <button class="btn sm" type="button" data-settings-retry hidden>重试</button>
-            <fieldset data-settings-fields hidden>
-              <label class="cortico-switchrow"><input id="settingReviewedTools" type="checkbox" /><span class="cortico-switch" aria-hidden="true"></span>自动授权已审查的读写工具</label>
-              <div class="form-grid">
-                <div class="form-field"><label for="settingRiskTool">工具</label><select class="kvselect" id="settingRiskTool"></select></div>
-                <div class="form-field"><label for="settingRiskLevel">风险等级</label><select class="kvselect" id="settingRiskLevel"><option value="exec">执行</option><option value="write">写入</option><option value="read">只读</option></select></div>
-              </div>
-              <button class="btn sm settings-add" type="button" id="addRiskTool">添加或更新分类</button>
-              <div class="chips" id="settingRiskList" aria-label="已配置的工具风险"></div>
-              <label class="consent-row" data-setting-confirm hidden><input type="checkbox" /> 我已核对工具行为，并了解分类会影响通配授权。</label>
-              <div class="token-actions form-actions"><button class="btn sm primary" type="submit" disabled>保存风险分类</button></div>
-            </fieldset>
-          </form>
-        </details>
       </div>
 
+      <!-- ============ 图片 ============ -->
       <div class="panel" id="panel-images" hidden>
         <section class="sheet security platform-settings">
-          <div class="sheethead"><div class="sheethead-text"><h2>图片处理</h2><div class="sh-desc">选择收到图片时传原图、用视觉模型转述或跳过。</div></div></div>
-          <form id="imageSettings" class="managed-settings" novalidate>
-            <p class="bridge-hint" data-settings-message role="status">正在读取设置…</p>
-            <button class="btn sm" type="button" data-settings-retry hidden>重试</button>
-            <fieldset data-settings-fields hidden>
-              <div class="form-grid">
-                <div class="form-field"><label for="settingImageMode">处理方式</label><select id="settingImageMode" class="kvselect"><option value="auto">自动 · 按 Coo 的读图能力</option><option value="image">发送原图</option><option value="describe">视觉转述</option><option value="off">关闭图片处理</option></select></div>
-                <div class="form-field" id="settingVisionRow"><label for="settingVision">转述使用的模型</label><select id="settingVision" class="kvselect"></select></div>
-              </div>
-              <div class="token-actions form-actions"><button class="btn sm primary" type="submit" disabled>保存图片设置</button></div>
-            </fieldset>
-          </form>
+          <div class="sheethead">
+            <div class="sheethead-text">
+              <h2>图片处理</h2>
+              <div class="sh-desc">选择收到图片或表情包时直传原图、用视觉模型转述或跳过（修改即刻保存）。</div>
+            </div>
+          </div>
+          <div class="form-grid" style="padding-top:16px;">
+            <div class="form-field">
+              <label for="settingImageMode">处理方式</label>
+              <select id="settingImageMode" class="kvselect">
+                <option value="auto">自动 · 按 Coo 的读图能力直传或转述</option>
+                <option value="image">始终直传原图</option>
+                <option value="describe">始终用视觉模型转成文字描述</option>
+                <option value="off">关闭图片处理</option>
+              </select>
+            </div>
+            <div class="form-field" id="settingVisionRow">
+              <label for="settingVision">转述使用的视觉模型</label>
+              <select id="settingVision" class="kvselect"></select>
+            </div>
+          </div>
         </section>
       </div>
 
       <!-- ============ 语音 ============ -->
       <div class="panel" id="panel-voice" hidden>
-
         <div class="voice-grid">
           <section class="sheet voice-sheet">
             <div class="sheethead">
               <div class="sheethead-text">
-
                 <h2>语音转写</h2>
                 <div class="sh-desc">将平台收到的语音转成文字，再交给 Coo。</div>
               </div>
@@ -444,24 +575,22 @@
               <span class="pill bad" id="sttPill">未配置</span>
             </div>
             <div class="voice-field">
-              <label class="voice-label" for="sttProvider">用哪个 Provider</label>
+              <label class="voice-label" for="sttProvider">识别服务 Provider</label>
               <select id="sttProvider" class="kvselect"></select>
               <div class="voice-current">
                 <span class="voice-current-k">当前</span><span id="sttName">—</span>
               </div>
             </div>
             <p class="voice-hint">
-              只转写桥接的会话，不依赖 AstrBot 的全局 STT 开关。没配或关着时语音只会留下
-              <code>[语音]</code>，没有转写文字。
+              只转写桥接的会话。关闭时语音只保留 <code>[语音]</code> 标记。
             </p>
           </section>
 
           <section class="sheet voice-sheet">
             <div class="sheethead">
               <div class="sheethead-text">
-
                 <h2>语音回复</h2>
-                <div class="sh-desc">Coo 想用语音时，桥会调 TTS 合成再发到 QQ。</div>
+                <div class="sh-desc">Coo 想用语音时，桥会调 TTS 合成再发回会话。</div>
               </div>
               <label class="cortico-switchrow">
                 <input type="checkbox" id="ttsEnabled" />
@@ -474,38 +603,81 @@
               <span class="pill bad" id="ttsPill">未配置</span>
             </div>
             <div class="voice-field">
-              <label class="voice-label" for="ttsProvider">用哪个 Provider</label>
+              <label class="voice-label" for="ttsProvider">合成服务 Provider</label>
               <select id="ttsProvider" class="kvselect"></select>
               <div class="voice-current">
                 <span class="voice-current-k">当前</span><span id="ttsName">—</span>
               </div>
             </div>
             <div class="voice-field">
-              <label class="voice-label" for="ttsMaxChars">语音字数上限（0 为不限）</label>
+              <label class="voice-label" for="ttsMaxChars">单条语音字数上限（0 为不限）</label>
               <input id="ttsMaxChars" class="kvselect mono" type="number" min="0" max="1000" step="1" required />
             </div>
             <div class="voice-test">
               <textarea id="ttsText" maxlength="300" rows="2" spellcheck="false">你好，我是 Coo。</textarea>
               <div class="voice-actions">
                 <button class="btn sm" type="button" id="btnVoicePreview">试听</button>
-                <button class="btn sm" type="button" id="btnVoiceSend">发到最近的 QQ 会话</button>
+                <select id="voiceTarget" class="kvselect" aria-label="测试语音目标"></select>
+                <button class="btn sm" type="button" id="btnVoiceSend">发送测试语音</button>
                 <span class="msgline" id="voiceMsg"></span>
               </div>
               <audio id="voicePlayer" controls hidden></audio>
             </div>
-            <p class="voice-hint">
-              语音只适合短句。桥没开 TTS、没有 Provider 或超过字数时会自动退回文字，
-              Cortico 那边会收到说明。
-            </p>
           </section>
         </div>
+      </div>
 
+      <!-- ============ 消息组件 ============ -->
+      <div class="panel" id="panel-components" hidden>
+        <form id="componentSettings" novalidate>
+          <section class="sheet component-scope">
+            <div>
+              <label for="componentScope">设置范围</label>
+              <select id="componentScope" class="kvselect" disabled></select>
+            </div>
+            <div id="componentScopeInfo" hidden>
+              <p id="componentSource"></p>
+              <button class="btn sm" id="componentInherit" type="button" hidden></button>
+            </div>
+          </section>
+          <p id="componentLoadStatus" class="sh-desc" role="status"></p>
+          <button class="btn sm" type="button" id="componentReload" hidden>重新读取设置</button>
+          <div id="componentControls" hidden>
+            <div class="component-cards">
+              <section class="sheet component-card">
+                <h2>转发目录</h2>
+                <p class="sh-desc">点开转发时先统计条目和图片，目录可以继续翻页。</p>
+                <div id="componentDirectory"></div>
+              </section>
+              <section class="sheet component-card">
+                <h2>附件传输</h2>
+                <p class="sh-desc">这些是每批的额度。Coo 可以请求下一批，或按组件位置单独读取。</p>
+                <div id="componentMedia"></div>
+              </section>
+            </div>
+            <section class="sheet component-card">
+              <h2>正文与字段</h2>
+              <p class="sh-desc">这些设置影响交给 Coo 的新消息。已保存的历史按当时的设置读取。</p>
+              <div id="componentText"></div>
+              <details class="component-catalog">
+                <summary>各类组件的字段设置 <span id="componentCatalogCount"></span></summary>
+                <div id="componentTypes"></div>
+              </details>
+            </section>
+            <div class="savebar component-savebar">
+              <span id="componentFeedback" role="status" aria-live="polite"></span>
+              <button class="btn" type="button" id="componentDiscard" disabled>还原</button>
+              <button class="btn primary" type="submit" id="componentSave" disabled>保存设置</button>
+            </div>
+          </div>
+        </form>
       </div>
 
     </div>
   </main>
 </div>
 
+<dialog id="review" aria-labelledby="reviewTitle"><form method="dialog"><h2 id="reviewTitle"></h2><p id="reviewCopy"></p><div class="form-actions"><button class="btn" value="cancel" autofocus>取消</button><button class="btn primary" value="apply" id="reviewApply">确认应用</button></div></form></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script type="module" src="./app.js"></script>
 </body>

@@ -103,6 +103,9 @@
 |---|---|
 | `rate_limited` | 超过每分钟发送上限 |
 | `door_closed` | 插件未启用 |
+| `mode_unsynced` | 模式尚未同步或权限代次已变化 |
+| `scope_denied` | 会话、消息或当前身份未获本轮范围授权 |
+| `bad_faces` | QQ 原生黄豆表情 ID 格式不合法或与语音冲突 |
 
 ### 工具帧（桥层直接拒绝）
 
@@ -114,7 +117,7 @@
 | `owner_auth_required` | 当前连接未获得这个主人账号的工具授权 |
 | `tool_failed` | 工具回调抛错；异常原文只进日志 |
 
-工具回调里的业务失败（白名单、过期、权限）沿用下面的中文说明，放在 `tool-ack.error`；能定位到桥层时用上表的英文 code。
+工具回调里的业务失败（白名单、过期、权限）将稳定错误码 `tool_failed` 放在 `tool-ack.error`，中文说明放在 `tool-ack.note`。
 
 ### 工具失败原因（按当前实现）
 
@@ -193,7 +196,8 @@ versionRefused     协议版本不匹配被拒次数
 | `events` | GET | SSE 实时流 |
 | `restart` | POST | 重开监听 |
 | `token` | GET/POST | 读取 / 生成 / 清除 token |
-| `reset` | POST | 清空统计与流水 |
+| `diagnose` | POST | 传入已知会话的 `umo`，返回 `checks` 和 `trigger`，不发送消息 |
+| `reset` | POST | 清空本次运行统计、最近 120 条流水和工具回执，保留去重记录 |
 
 `POST instances` 接收 `{instance, version, policy, confirmed, confirmPreempt}`。新生效的抢占按会话范围确认，`confirmPreempt` 使用 `{private: true}` 或 `{group: true}`，同时开启时可一并提交两个字段。会话权限扩展继续通过 `confirmed` 确认。
 
@@ -306,11 +310,11 @@ Cortico Bridge: 识图失败 provider=... —— ...
 ```bash
 # 插件
 python -m py_compile main.py bridge.py deliver.py tools.py owner_event.py errors.py
-python -m unittest discover -s tests
+python -m py_compile diagnostics.py service_protocol.py bridge_provider.py message_segments.py
 
 # World
 pnpm typecheck
-pnpm test
+pnpm build:web
 ```
 
 前端语法：
@@ -319,4 +323,4 @@ pnpm test
 node --check views/status/app.js
 ```
 
-具体用例数量以实际输出为准，不在文档里写死。
+支持 `bridge_health` 的 World 可以发出 `health-probe`。桥返回同一 `rid` 的 `health-reply`，附带 `health` 汇总，不包含消息正文。World 等待回执的时间上限为 5 秒。

@@ -2,7 +2,11 @@
 
 <img src="./logo.png" width="88" alt="Coo 桥控制台" align="right">
 
-**当前版本 1.3.14，配套 Coo World 1.3.14**
+**当前版本 1.3.15，配套 Coo World 1.3.15，协议 v3**
+
+控制台显示各实例的桥内范围，唤醒由 AstrBot 判断。用「实例接入 → 检查一个会话」核查已知会话，使用 Coo 的「检测链路」测量往返时间。这两项都不会发送聊天消息。消息记录保留本次运行的最近 120 条，处理耗时从桥准备消息开始计算。结果未知时请先核实原会话。
+
+AstrBot 4.30.4 上的其他插件可以通过 `ctx.service` 调用 `coo-health` 的异步 `snapshot()`，获取版本、实例数量和汇总计数。服务不提供聊天正文或发消息权限。
 
 把 AstrBot 收到的 QQ 消息转给 [Cortico](https://github.com/Pal-AI-Lab/Cortico) 的人格，再把它的回复发回群里。  
 *Bridge QQ messages from AstrBot to [Cortico](https://github.com/Pal-AI-Lab/Cortico) persona and send replies back to QQ.*
@@ -175,8 +179,8 @@ AstrBot 自己的模型不参与这些轮次；桥没连上时插件什么都不
 - 概览显示连接状态和流量计数。「消息记录」提供会话流水、工具回执和最近会话。
 - **群聊与频道**：会话范围、名单和群聊投递方式。
 - **私聊**：私聊范围、名单和私聊投递方式。
-- **工具**：按来源插件分组，搜索工具名/参数/说明，按风险筛选，只看已选，组内全选。改完有固定保存条，可撤销；`Ctrl+S` 保存，`/` 聚焦搜索。停用的工具会标出来，最近用过的会带一个绿点。
-- **语音**：STT/TTS Provider 状态、允许 Coo 用语音说话、试听、发到最近的 QQ 会话。语音按配置的 provider id 取，不依赖 AstrBot 的全局 TTS/STT 开关；没开、没 Provider、太长或失败都会自动退回文字。
+- **工具**按插件分组，可以搜索工具名、参数或说明，按风险分类筛选。授权变更自动保存，请核对同步结果。
+- **语音**显示转写和合成服务状态。「试听」只在网页播放。要发送测试语音，请先选择会话，再核对目标和文字并确认。测试语音合成失败时不会改发文字。
 - 两个维护按钮「重开监听 / 清空统计」留在页头；清空统计会一起清掉面板上的流水。
 
 ## 状态接口与 token
@@ -212,7 +216,7 @@ token 的复制 / 生成 / 清除都走 `POST /token`：
 
 | 帧 | 方向 | 关键字段 |
 |---|---|---|
-| `hello` | World → 插件 | `v`、`token`（兼容）、`capabilities.images` |
+| `hello` | World → 插件 | `v`、`capabilities`（令牌仅通过 `Authorization: Bearer` 传递） |
 | `ready` | 插件 → World | `v`、`channel`、`self`、`admins`、`tts`、`conversations[]`（最多 20 条最近会话） |
 | `msg` | 插件 → World | `umo`、`conv`、`sender`、`text`、`mentioned`、真人消息的 `deliveryTrigger`、`images` / `image_errors`、通知用 `kind: "notice"` |
 | `tick` | 插件 → World | `ts`（epoch 秒） |
@@ -230,7 +234,7 @@ token 的复制 / 生成 / 清除都走 `POST /token`：
 
 ```bash
 python -m py_compile main.py bridge.py deliver.py tools.py owner_event.py errors.py
-python -m unittest discover -s tests
+python -m py_compile diagnostics.py service_protocol.py bridge_provider.py message_segments.py
 node --check views/status/app.js
 ```
 

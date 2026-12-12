@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
+import inspect
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
+from collections import OrderedDict
 from typing import Any, Callable
 
 from astrbot.api import logger
@@ -33,6 +38,29 @@ UMO_MAX = 500
 UMO_TTL_SECONDS = 30 * 24 * 60 * 60
 # 单次平台发送的上限；超时后结果就是「未知」，不能当成功，也不能当没发。
 SEND_TIMEOUT = 20.0
+
+# 当前异步发送任务的捕获上下文：(expected_umo, expected_kind, expected_id, captured_list)
+_SEND_CAPTURE_CTX: contextvars.ContextVar[tuple[str, str, str, list[Any]] | None] = (
+    contextvars.ContextVar("cortico_send_capture", default=None)
+)
+_SEND_ACTIONS = frozenset(("send_group_msg", "send_private_msg", "send_msg"))
+_QQ_SUBSESSION_RE = re.compile(r"^\d+_\d+$")
+
+
+def _matches_send_target(action: str, params: Any, expected_kind: str, expected_id: str) -> bool:
+    if not expected_kind or not expected_id or not isinstance(params, dict):
+        return False
+    if action == "send_group_msg":
+        return expected_kind == "group" and _s(params.get("group_id")).strip() == expected_id
+    if action == "send_private_msg":
+        return expected_kind == "private" and _s(params.get("user_id")).strip() == expected_id
+    if action == "send_msg":
+        msg_type = _s(params.get("message_type")).strip().lower()
+        if msg_type == "group" or (not msg_type and params.get("group_id") is not None):
+            return expected_kind == "group" and _s(params.get("group_id")).strip() == expected_id
+        if msg_type == "private" or (not msg_type and params.get("user_id") is not None):
+            return expected_kind == "private" and _s(params.get("user_id")).strip() == expected_id
+    return False
 
 
 def _s(value: Any) -> str:
@@ -59,6 +87,8 @@ class Delivery:
         self._umos: dict[str, dict] = {}
         self._legacy: dict[str, str] = {}
         self._send_stamps: list[float] = []
+        self._sent_messages: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._last_sent_by_umo: OrderedDict[str, str] = OrderedDict()
         # 重启后会话表为空会发不出去；把 umo 落到插件数据目录。
         self._umos_file = os.path.join(data_dir, "umos.json") if data_dir else ""
         self._last_save_attempt = 0.0
@@ -253,6 +283,7 @@ class Delivery:
         umo: str,
         message_id: str = "",
         sender: str = "",
+        name: str = "",
     ) -> None:
         target = _s(umo).strip()
         parsed = self._parse_umo(target)
@@ -283,6 +314,10 @@ class Delivery:
             entry["lastMessageId"] = _s(message_id)
         if sender:
             entry["lastSender"] = _s(sender)
+        clean_name = _s(name).strip()[:120]
+        if clean_name and entry.get("name") != clean_name:
+            entry["name"] = clean_name
+            self._dirty = True
         if platform_id and conv_kind and conv_id:
             self._legacy[f"{platform_id}|{conv_kind}|{conv_id}"] = target
         self._prune()
@@ -314,6 +349,120 @@ class Delivery:
             return next(iter(candidates))
         return None
 
+    def merge_aliases(self, aliases: dict[str, Any]) -> None:
+        """从宿主 AstrBot 的 UmoAlias 表补齐会话名称；绝不覆盖已有条目的 lastSeen。"""
+        if not isinstance(aliases, dict) or not aliases:
+            return
+        now = time.time()
+        existing_fresh_ts = [
+            _num(item.get("lastSeen"))
+            for item in self._umos.values()
+            if self._fresh(_num(item.get("lastSeen")))
+        ]
+        floor_ts = now - UMO_TTL_SECONDS + 1.0
+        if existing_fresh_ts:
+            oldest = min(existing_fresh_ts)
+            fallback_ts = max(floor_ts, oldest - 60.0)
+            if fallback_ts >= oldest:
+                fallback_ts = max(floor_ts, oldest - 1.0)
+            fallback_ts = min(fallback_ts, now - 1.0)
+        else:
+            fallback_ts = now - 60.0
+
+        changed = False
+        for raw_umo, raw_val in aliases.items():
+            if isinstance(raw_val, tuple) and len(raw_val) == 2:
+                raw_name, raw_ts = raw_val
+            else:
+                raw_name, raw_ts = raw_val, None
+            target = _s(raw_umo).strip()
+            clean_name = _s(raw_name).strip()[:120]
+            if not target or not clean_name:
+                continue
+            parsed = self._parse_umo(target)
+            if parsed is None:
+                continue
+            platform, kind, session = parsed
+            if clean_name == session:
+                continue
+            entry = self._umos.get(target)
+            if entry is not None:
+                if not self._fresh(_num(entry.get("lastSeen"))):
+                    continue
+                if entry.get("name") != clean_name:
+                    entry["name"] = clean_name
+                    self._dirty = True
+                    changed = True
+                continue
+            # 双重防线：拒绝明显来自 QQ unique_session 的 uid_gid 成员子会话
+            if kind == "group" and _QQ_SUBSESSION_RE.fullmatch(session):
+                continue
+            if raw_ts is not None:
+                ts = _num(raw_ts, 0.0)
+                if not self._fresh(ts):
+                    continue
+                ts = min(ts, now - 1.0)
+            else:
+                ts = fallback_ts
+            self._umos[target] = {
+                "umo": target,
+                "platform": platform,
+                "kind": kind,
+                "id": session,
+                "name": clean_name,
+                "firstSeen": ts,
+                "lastSeen": ts,
+                "lastMessageId": "",
+                "lastSender": "",
+            }
+            self._dirty = True
+            changed = True
+        if changed:
+            self._prune()
+            self._save_umos()
+
+    def _record_sent_result(self, umo: str, raw_ret: Any) -> None:
+        msg_id = ""
+        if isinstance(raw_ret, dict):
+            if raw_ret.get("status") == "failed":
+                return
+            inner = raw_ret.get("data") if isinstance(raw_ret.get("data"), dict) else raw_ret
+            msg_id = _s(inner.get("message_id") or inner.get("id") or raw_ret.get("message_id") or raw_ret.get("id")).strip()
+        elif isinstance(raw_ret, int) and not isinstance(raw_ret, bool):
+            msg_id = str(raw_ret)
+        elif isinstance(raw_ret, str) and raw_ret.strip():
+            msg_id = raw_ret.strip()
+        if not msg_id or not umo:
+            return
+        now = time.time()
+        key = (umo, msg_id)
+        self._sent_messages[key] = now
+        self._sent_messages.move_to_end(key)
+        self._last_sent_by_umo[umo] = msg_id
+        self._last_sent_by_umo.move_to_end(umo)
+        while len(self._sent_messages) > 120:
+            self._sent_messages.popitem(last=False)
+        while len(self._last_sent_by_umo) > 60:
+            self._last_sent_by_umo.popitem(last=False)
+
+    def claim_recall_target(self, umo: str, message_id: str = "", ttl: float = 120.0) -> str:
+        """校验并消费一条由本桥在 ttl 秒内发出的消息 ID，防止误撤他人消息。"""
+        target_id = _s(message_id).strip() or self._last_sent_by_umo.get(umo, "")
+        if not umo or not target_id:
+            return ""
+        key = (umo, target_id)
+        stamp = self._sent_messages.get(key)
+        if stamp is None or time.time() - stamp > ttl:
+            self._sent_messages.pop(key, None)
+            return ""
+        self._sent_messages.pop(key, None)
+        if self._last_sent_by_umo.get(umo) == target_id:
+            self._last_sent_by_umo.pop(umo, None)
+        return target_id
+
+    def last_sent_id(self, umo: str) -> str:
+        return self._last_sent_by_umo.get(umo, "")
+
     def known_conversations(self) -> list[dict]:
         now = time.time()
         rows = []
@@ -322,17 +471,21 @@ class Delivery:
             if not self._fresh(ts):
                 continue
             rows.append(
-                {
-                    "key": umo,
-                    "umo": umo,
-                    "platform": item.get("platform", ""),
-                    "kind": item.get("kind", ""),
-                    "id": item.get("id", ""),
-                    "name": item.get("name", ""),
-                    "age_sec": round(now - ts),
-                }
+                (
+                    ts,
+                    {
+                        "key": umo,
+                        "umo": umo,
+                        "platform": item.get("platform", ""),
+                        "kind": item.get("kind", ""),
+                        "id": item.get("id", ""),
+                        "name": item.get("name", ""),
+                        "age_sec": round(now - ts),
+                    },
+                )
             )
-        return sorted(rows, key=lambda row: row["age_sec"])
+        rows.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in rows]
 
     # ---------- 发送 ----------
 
@@ -412,6 +565,7 @@ class Delivery:
         allow_text_fallback: bool,
         at: list[str] | None = None,
         conv_kind: str = "",
+        faces: list[int] | None = None,
     ) -> tuple[Any, bool, bool, bool, list[str], bool]:
         """构造消息链；返回 (chain, 用了语音, 加了引用, 加了图, notes, 是否中止)。
 
@@ -486,14 +640,119 @@ class Delivery:
 
         if text and not used_voice:
             chain.chain.append(Plain(text))
+        if faces and not used_voice:
+            try:
+                from astrbot.api.message_components import Face
+                for fid in faces:
+                    chain.chain.append(Face(id=int(fid)))
+            except Exception as exc:
+                logger.debug("Cortico Bridge: QQ 原生表情构造失败 —— %s", exc)
+                notes.append("原生表情构造失败，已忽略表情")
         if image:
             chain.chain.append(Image.fromBase64(_s(image.get("base64"))))
             image_added = True
         return chain, used_voice, reply_added, image_added, notes, False
 
-    async def _send_once(self, umo: str, chain, reply_event=None) -> bool | None:
-        send = reply_event.send(chain) if reply_event is not None else self._context.send_message(umo, chain)
-        return await asyncio.wait_for(send, timeout=SEND_TIMEOUT)
+    @staticmethod
+    def _is_real_callable(obj: Any) -> bool:
+        return callable(obj) and not isinstance(obj, functools.partial)
+
+    def _call_action_holder(self, bot):
+        """定位真实承载 call_action 的对象（优先 aiocqhttp 的 bot._api / bot.api，再退回 bot）。"""
+        if bot is None:
+            return None
+        for attr in ("_api", "api"):
+            holder = getattr(bot, attr, None)
+            if holder is None or isinstance(holder, functools.partial):
+                continue
+            fn = getattr(holder, "call_action", None)
+            if self._is_real_callable(fn):
+                return holder
+        fn = getattr(bot, "call_action", None)
+        if self._is_real_callable(fn):
+            return bot
+        return None
+
+    def _ensure_call_action_wrapped(self, bot) -> None:
+        """幂等地包装 call_action，通过 ContextVar 精准捕获当前发送任务的 message_id。"""
+        holder = self._call_action_holder(bot)
+        if holder is None:
+            return
+        orig = getattr(holder, "call_action", None)
+        if not self._is_real_callable(orig) or getattr(orig, "_cortico_wrapped_call_action", False):
+            return
+
+        @functools.wraps(orig)
+        async def _wrapped_call_action(*args, **kwargs):
+            result = orig(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            ctx = _SEND_CAPTURE_CTX.get()
+            if ctx is not None:
+                action = _s(args[0] if args else kwargs.get("action", "")).strip()
+                if action in _SEND_ACTIONS:
+                    _expected_umo, expected_kind, expected_id, captured_list = ctx
+                    params = args[1] if len(args) > 1 and isinstance(args[1], dict) else kwargs
+                    if _matches_send_target(action, params, expected_kind, expected_id):
+                        captured_list.append(result)
+            return result
+
+        setattr(_wrapped_call_action, "_cortico_wrapped_call_action", True)
+        try:
+            setattr(holder, "call_action", _wrapped_call_action)
+            with contextlib.suppress(AttributeError, TypeError):
+                setattr(holder, "_cortico_wrapped_call_action", True)
+        except (AttributeError, TypeError):
+            logger.debug("Cortico Bridge: 无法包装 call_action（%s）", type(holder).__name__)
+
+    def _resolve_bot_for_umo(self, umo: str, reply_event=None):
+        bot = getattr(reply_event, "bot", None) if reply_event is not None else None
+        if bot is not None:
+            return bot
+        parsed = self._parse_umo(umo)
+        get_inst = getattr(self._context, "get_platform_inst", None)
+        if parsed and callable(get_inst):
+            inst = get_inst(parsed[0])
+            return getattr(inst, "bot", None)
+        return None
+
+    async def _send_once(self, umo: str, chain, reply_event=None) -> Any:
+        bot = self._resolve_bot_for_umo(umo, reply_event)
+        parsed = self._parse_umo(umo)
+        expected_kind = parsed[1] if parsed else ""
+        expected_id = parsed[2] if parsed else ""
+        captured: list[Any] = []
+
+        if bot is not None:
+            self._ensure_call_action_wrapped(bot)
+
+        raw_hooks = None
+        if bot is not None:
+            if hasattr(bot, "__dict__") and "_on_called_api_funcs" in bot.__dict__:
+                raw_hooks = bot.__dict__["_on_called_api_funcs"]
+            elif not hasattr(bot, "__dict__"):
+                raw_hooks = getattr(bot, "_on_called_api_funcs", None)
+        hooks = raw_hooks if isinstance(raw_hooks, list) else None
+
+        async def _api_hook(api: str, data: Any, result: Any) -> None:
+            if api in _SEND_ACTIONS and _matches_send_target(api, data, expected_kind, expected_id):
+                captured.append(result)
+
+        if hooks is not None:
+            hooks.append(_api_hook)
+        ctx_token = _SEND_CAPTURE_CTX.set((umo, expected_kind, expected_id, captured))
+        try:
+            send = reply_event.send(chain) if reply_event is not None else self._context.send_message(umo, chain)
+            res = await asyncio.wait_for(send, timeout=SEND_TIMEOUT)
+        finally:
+            _SEND_CAPTURE_CTX.reset(ctx_token)
+            if hooks is not None and _api_hook in hooks:
+                hooks.remove(_api_hook)
+        for item in captured:
+            self._record_sent_result(umo, item)
+        if res is not False and res is not True and res is not None:
+            self._record_sent_result(umo, res)
+        return res
 
     async def _send_plain(self, umo: str, text: str, reply_event=None) -> tuple[str, str]:
         """降级发一条纯文字；返回 (status, note)。
@@ -537,6 +796,7 @@ class Delivery:
         allow_text_fallback: bool = True,
         at: list[str] | None = None,
         *,
+        faces: list[int] | None = None,
         may_dispatch: Callable[[], bool] | None = None,
         reply_event=None,
     ) -> tuple[bool, str, bool, bool, str]:
@@ -570,7 +830,7 @@ class Delivery:
         try:
             chain, used_voice, reply_added, image_added, notes, aborted = (
                 await self._compose_chain(
-                    umo, text, reply_to, image, voice, allow_text_fallback, at or [], conv_kind
+                    umo, text, reply_to, image, voice, allow_text_fallback, at or [], conv_kind, faces or []
                 )
             )
         except Exception as exc:  # noqa: BLE001
@@ -578,7 +838,7 @@ class Delivery:
             logger.debug("Cortico Bridge: 附件构造失败（%s）", type(exc).__name__)
             if text.strip() and allow_text_fallback:
                 if may_dispatch is not None and not may_dispatch():
-                    return False, "该会话未获授权", False, False, "scope_denied"
+                    return False, "该会话未获授权", False, False, codes.SCOPE_DENIED
                 status, why = await (self._send_plain(umo, text) if reply_event is None else self._send_plain(umo, text, reply_event))
                 if status == "ok":
                     return True, "附件构造失败，已改发纯文字", False, False, ""
@@ -599,7 +859,7 @@ class Delivery:
         note = _join_notes(notes)
 
         if may_dispatch is not None and not may_dispatch():
-            return False, "该会话未获授权", False, False, "scope_denied"
+            return False, "该会话未获授权", False, False, codes.SCOPE_DENIED
         try:
             ok = await (self._send_once(umo, chain) if reply_event is None else self._send_once(umo, chain, reply_event))
         except asyncio.TimeoutError:
@@ -616,7 +876,7 @@ class Delivery:
             # 平台明确说没发：有附件且还有正文时，降级重试一次纯文字。
             if had_attachment and text.strip() and allow_text_fallback:
                 if may_dispatch is not None and not may_dispatch():
-                    return False, "该会话未获授权", False, False, "scope_denied"
+                    return False, "该会话未获授权", False, False, codes.SCOPE_DENIED
                 status, why = await (self._send_plain(umo, text) if reply_event is None else self._send_plain(umo, text, reply_event))
                 if status == "ok":
                     notes.append("附件未发出，已改发纯文字")

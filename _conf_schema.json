@@ -253,5 +253,11 @@
     "type": "list",
     "default": [],
     "invisible": true
+  },
+  "component_settings": {
+    "description": "消息组件全局设置与实例覆盖",
+    "type": "dict",
+    "default": {},
+    "invisible": true
   }
 }

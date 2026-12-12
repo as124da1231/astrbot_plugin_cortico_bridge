@@ -17,3 +17,11 @@ Thumbs.db
 # 日志与缓存
 *.log
 .cache/
+node_modules/
+/tests/
+/shared/umo-vectors.json
+/.venv/
+/.runtime/
+/models/
+*.tgz
+.env

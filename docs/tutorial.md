@@ -1,6 +1,6 @@
 # 从零接入：Cortico 桥 + Coo + QQ
 
-> 这份教程保留早期 QQ 桥的部署流程。使用 1.3.12 时请看 [新版新手图文教程](beginner-guide.md)，其中的连接、主人绑定、群聊权限和排错步骤以当前实例界面为准。
+> 这份教程保留早期 QQ 桥的部署流程。使用 1.3.15 时请看 [新版新手图文教程](beginner-guide.md)。
 
 这份教程面向第一次部署的人。目标只有一条：
 
@@ -250,10 +250,10 @@ World 是 link 加载时，改完 `src/world.ts` 要**完整重启 Coo**。
 ```bash
 # 插件
 cd astrbot_plugin_cortico_bridge
-python -m unittest discover -s tests
+python -m py_compile main.py bridge.py
 
 # World
 cd cortico-world-astrbot
 pnpm typecheck
-pnpm test
+pnpm build:web
 ```
